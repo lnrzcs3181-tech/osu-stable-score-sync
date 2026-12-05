@@ -1,163 +1,138 @@
-# osu!stable Score Sync
+# osu!stable 本地成绩同步工具（osu-stable-score-sync）
 
-**Offline, cross-machine local score sync for osu! (stable client).**
+**离线 · 跨电脑 · 合并式**的 osu!stable 本地成绩同步工具。
 
-Export your local scores into a portable score pack, move it to another PC
-(USB stick, network share — anything), and **merge** it into that machine's
-`scores.db` — safely, idempotently, with verified backups. Pure Python
-standard library, zero third-party dependencies, no `pip install`.
+把本机成绩导出成一个「成绩包」，拷到另一台电脑（U 盘 / 网盘都行），
+安全地**合并**进那台机器的 `scores.db` —— 不是覆盖，是合并：
+两边都有的自动去重，包里多出的新增，冲突由你决定，回放缺哪个补哪个。
+纯 Python 标准库 + tkinter，**零第三方依赖，无需 pip install**。
 
-[中文说明](README.zh-Hans.md) · [设计文档（中文）](docs/DESIGN.zh.md) · [v4 修复说明（中文）](docs/release-notes-v4.zh.md)
+[English](README.en.md) · [设计文档](docs/DESIGN.zh.md) · [v4 修复说明](docs/release-notes-v4.zh.md) · [历史版本存档](legacy/README.md)
 
-> **Not affiliated with ppy / osu!** — "osu!" is a trademark of ppy Pty Ltd,
-> used here only to describe compatibility. This is a community tool that
-> reads and writes **local files** only: it never logs in, never submits
-> anything, and never talks to game servers.
+> **与 ppy / osu! 官方无关。** "osu!" 是 ppy Pty Ltd 的商标，此处仅用于说明兼容对象。
+> 本工具只读写**本地文件**：不登录、不上传、不与游戏服务器通信。
+> 只面向 osu!stable（旧客户端）；osu!lazer 是完全不同的引擎与数据库，不支持。
 
-## Why
+## 它解决什么问题
 
-In osu!stable, your local scores live in `scores.db` plus `.osr` replays in
-`Data/r`. Copying that file to a new PC **replaces** whatever the other
-machine already had. This tool merges instead:
+osu!stable 的本地成绩存在 `scores.db` + `Data/r` 里的 `.osr` 回放中。
+直接把文件拷到新电脑 = **覆盖**对方已有的成绩。本工具做的是融合：
 
-| Situation | What happens |
+| 情况 | 处理方式 |
 |---|---|
-| Same score on both machines (same beatmap + play time) | kept once — repeated imports are idempotent |
-| Score only in the pack | added |
-| Same score key but different data | you choose: keep target / overwrite from pack / skip |
-| Replay missing on the target | file copied; existing files are never overwritten (no-clobber `_sync1` naming) |
-| Beatmap not installed on the target | listed as *Artist - Title [Difficulty]* + official download link, not a raw md5 |
+| 两边都有同一条成绩（谱面 md5 + 游玩时间相同） | 只保留一条 —— 反复导入天然幂等 |
+| 成绩只在包里 | 新增 |
+| 同一条键、内容不同 | 你选：保留目标机 / 用包覆盖 / 只报告 |
+| 目标机缺回放文件 | 复制过去；绝不覆盖已有文件（冲突时另存 `_sync1` 新名） |
+| 本机没装某张谱面 | 显示「曲名 + 难度 + 模式 + 官网下载链接」，不再是一串 md5 |
 
-## Features
+## 主要特性
 
-- **Merge engine as pure functions** (`merge.py`) — plan/apply split, the
-  merge logic never touches the filesystem, so it is easy to review and test.
-- **Byte-exact `scores.db` round-trip** — every score field is parsed and
-  written back verbatim, including the notorious empty-string encodings
-  (`0x00` vs `0x0B 0x00`) that follow `mods`. The self-test proves
-  `serialize(parse(file)) == file`, byte for byte.
-- **Safety chain before any write**: osu!.exe running? → md5-verified backup
-  → atomic write (same-directory temp file + fsync + replace) → re-parse and
-  count check → replays copied with no-clobber naming. Any step that fails
-  before the atomic replace leaves the original `scores.db` untouched; if the
-  post-write check fails, the tool names the backup to restore. Restoring a
-  backup goes through the same osu!-running check.
-- **Missing beatmaps become human-readable** — packs carry `beatmaps.json`
-  (artist / title / difficulty / mode / beatmapset ID). A dedicated GUI tab
-  sorts them by "how many imported scores depend on this map", opens the
-  official download page on double-click, and exports CSV.
-- **Optional online lookup, off by default** — for old packs that contain
-  only md5s, one button resolves them through a community mirror. It sends
-  only beatmap md5s, caches results locally, and network failure changes
-  nothing else.
-- **Diagnostics** — `diag.py` prints a read-only report (versions, string
-  encoding distribution, hex context on failure, heuristic layout scan) that
-  you can paste into a bug report when a new osu! build breaks parsing.
-- **Zero dependencies** — Python 3.9+ standard library only, tkinter GUI.
+- **逐字节 round-trip**：`scores.db` 里每条成绩的每个字段原样解析、原样写回，
+  包括 `mods` 之后那个字符串字段的两种空值编码（`0x00` 与 `0x0B 0x00`）。
+  自测断言 `序列化(解析(文件)) == 文件` 逐字节成立。
+- **写库前的完整安全链**：检测 osu!.exe 是否在运行 → 备份并用 md5 校验 →
+  同目录临时文件 + fsync + 原子替换 → 写完重新解析并核对条数 →
+  回放按「绝不覆盖」规则复制。写入前任何一步失败，原始文件一个字节都不会被动过；
+  写入后的自检失败会明确告知用哪个备份还原。还原备份同样会先检查游戏是否在运行。
+- **缺失谱面人话化**：导出包自带 `beatmaps.json`（曲名/难度/模式/谱面集编号）。
+  界面有专门的「缺失谱面」页：按影响成绩数排序、双击直接打开官网下载页、
+  一键复制全部链接、导出 CSV。
+- **联网反查默认关闭**：只有旧版包（只有 md5）需要时才手动点按钮，
+  通过社区镜像查询；只发送谱面 md5，不发账号、不发文件内容，结果本地缓存。
+  网络失败只是「查不到」，融合写库完全不受影响。
+- **可复制报错 + 只读诊断**：解析失败时 `diag.py` 输出完整诊断
+  （版本分布、编码分布、十六进制上下文、启发式布局扫描），整段复制即可提 issue。
+- **零依赖**：Python 3.9+ 标准库，tkinter 界面。
 
-## Quick start
+## 快速开始
 
 ```bat
-python osu_score_sync.py                    :: launch the GUI
-python selftest.py                          :: 117 assertions, temp dirs only
-python selftest.py --real "D:\Games\osu!"   :: + read-only check of a real install
-python diag.py "D:\Games\osu!"              :: read-only diagnostics
+python osu_score_sync.py                    :: 启动图形界面
+python selftest.py                          :: 117 项断言，全部在临时目录里跑
+python selftest.py --real "D:\Games\osu!"   :: 额外对真实库做只读校验
+python diag.py "D:\Games\osu!"              :: 只读诊断（解析失败时把输出整段发 issue）
 ```
 
-Typical flow:
+典型流程：
 
-1. **Export** tab → pick your osu! folder → select scores (or "all") →
-   generate a pack `.zip` (~150 KB scores-only, ~10 MB with replays).
-2. Move the zip to the other PC — USB, cloud drive, whatever you like.
-3. **Import** tab → pick the pack → **Preview** shows the full merge plan
-   (nothing is written yet) → **Execute**.
-4. **Missing beatmaps** tab → download what you care about, highest impact
-   first. **Backups** tab → browse / restore / delete `scores.db` backups.
+1. **导出**页 → 选 osu! 目录 → 勾选成绩（或全选）→ 生成成绩包 `.zip`
+   （只含成绩约 150 KB，含回放约 10 MB）。
+2. 把 zip 拷到另一台电脑（U 盘、网盘随意）。
+3. **导入**页 → 选包 → **预演**（不写盘，先看完整计划）→ **执行融合**。
+4. **缺失谱面**页 → 按影响面优先下载谱面；**备份与回滚**页可随时还原或删除旧备份。
 
-## Offline by default
+## 离线声明
 
-The whole sync works with the network cable unplugged: packs are plain zip
-files you move yourself. The single optional network feature is the
-"look up missing beatmaps" button for legacy packs. When pressed, it queries
-`catboy.best` (an osu! API v2 compatible community mirror) with **only the
-beatmap md5s** — no account data, no file contents — one request every
-0.25 s, results cached locally in `cache/`. If the mirror is down you simply
-see md5s again; merging is never affected.
+上述全部功能**断网也能用**：成绩包就是普通 zip，怎么搬运都行。
+唯一的可选联网功能是针对旧包的「联网查询缺失谱面」按钮：
+按下后向 catboy.best（osu! API v2 兼容的社区镜像）发送**仅谱面 md5**，
+每次请求间隔 0.25 秒，结果缓存在本地 `cache/`。
+镜像故障时只是退回显示 md5，其余功能不受任何影响。
 
-**A note on privacy:** a score pack records your player name, machine
-hostname and osu! folder path in `manifest.json`. Share packs only with
-people you trust.
+**隐私提示：** 成绩包的 `manifest.json` 里记录了玩家名、机器名和 osu! 文件夹路径，
+请只把成绩包分享给你信任的人。
 
-## The score pack format (schema 2)
+## 成绩包格式（schema 2）
 
 ```
-osu-scores-<player>-<machine>-<time>.zip
-├── manifest.json    schema, counts, source machine/player, scores.db sha256
-├── scores.jsonl     one score per line (human-readable, for manual checks)
-├── scores.db        subset of the source scores.db (v1-compatible encoding)
-├── beatmaps.json    artist / title / difficulty / mode / beatmapset-id
-└── replays/         optional *.osr
+osu-scores-<玩家>-<机器名>-<时间>.zip
+├── manifest.json    元信息（schema、条数、来源机器/玩家、scores.db sha256）
+├── scores.jsonl     每条成绩一行 JSON（人类可读，便于人工核对）
+├── scores.db        源端 scores.db 的子集副本（默认 v1 兼容编码）
+├── beatmaps.json    每个谱面的 曲名/难度/模式/谱面集编号
+└── replays/         可选，*.osr
 ```
 
-Exports default to **v1-compatible encoding**, so the frozen tools in
-`legacy/` can still read packs made by the current version.
+导出默认勾选 **v1 兼容编码**，`legacy/` 里的历史版本工具也能读取新包。
 
-## Requirements
+## 环境要求
 
-- Windows (osu!stable is Windows software; process detection uses `tasklist`)
-- Python 3.9+ **with tkinter** (python.org installers include it); tested on
-  3.12 and 3.14
-- osu! **stable** — the legacy client. osu!lazer uses a completely different
-  engine and database and is not supported.
+- Windows（osu!stable 本身是 Windows 软件；进程检测用 `tasklist`）
+- Python 3.9+ **带 tkinter**（python.org 安装包自带）；实测 3.12 / 3.14 可用
+- osu! **stable**（旧客户端）
 
-## Self-test
+## 自测
 
-`python selftest.py` runs 117 assertions entirely inside temp directories:
-parser round-trips, mixed string encodings, Target Practice extras, error
-message quality, replay naming rules, merge / conflict / idempotency,
-pack export → import end-to-end, execute-import under all three conflict
-policies, backup / restore. Add `--real <osu folder>`
-for an extra read-only round-trip check of your actual `scores.db`.
+`python selftest.py` 跑 117 项断言，全部在临时目录进行：解析 round-trip、
+混合编码、Target Practice extra、报错文本质量、回放命名规则、
+融合/冲突/幂等、成绩包导出→导入端到端、三种冲突策略下的真实写盘、备份/还原。
+加 `--real <osu目录>` 可额外对真实 `scores.db` 做只读 round-trip 校验。
 
-## Project layout
+## 目录结构
 
-| File | Role |
+| 文件 | 作用 |
 |---|---|
-| `osu_score_sync.py` | entry point — tkinter GUI (export / import / missing beatmaps / backups) |
-| `osu_db.py` | `scores.db` binary parse & serialize, byte-exact |
-| `merge.py` | pure merge engine: `build_plan` / `apply_plan` |
-| `pack.py` | score pack export / load (zip, schema 2) |
-| `beatmaps.py` | Songs scanner: `.osu` md5 → title / difficulty / mode, with disk cache |
-| `beatmap_lookup.py` | optional online md5 → title lookup (off by default) |
-| `core.py` | orchestration — the only place that decides what gets written |
-| `safety.py` | process check / verified backup / atomic write / restore |
-| `diag.py` | read-only diagnostics for `scores.db` |
-| `selftest.py` | 117 assertions, temp dirs only |
-| `legacy/v1`, `legacy/v2` | frozen pre-release versions (see [legacy/README.md](legacy/README.md)) |
-| `docs/` | design notes & release notes (Chinese) |
+| `osu_score_sync.py` | 入口 —— tkinter 界面（导出 / 导入 / 缺失谱面 / 备份） |
+| `osu_db.py` | `scores.db` 二进制读写，逐字节还原 |
+| `merge.py` | 融合引擎（纯函数）：`build_plan` / `apply_plan` |
+| `pack.py` | 成绩包导出 / 读取（zip，schema 2） |
+| `beatmaps.py` | Songs 扫描：`.osu` md5 → 曲名/难度/模式（带磁盘缓存） |
+| `beatmap_lookup.py` | 可选联网反查（默认关闭） |
+| `core.py` | 业务编排 —— 唯一决定「写什么」的模块 |
+| `safety.py` | 进程检测 / 校验备份 / 原子写 / 还原 |
+| `diag.py` | `scores.db` 只读诊断 |
+| `selftest.py` | 117 项断言，只用临时目录 |
+| `legacy/v1`、`legacy/v2` | 发布前的历史版本存档（见 [legacy/README.md](legacy/README.md)） |
+| `docs/` | 设计思路与发布说明（中文） |
 
-## Known limitations
+## 已知限制
 
-- Close osu! **completely** before importing — the game rewrites `scores.db`
-  when it exits.
-- osu!stable only; not lazer.
-- `BeatmapSetID` is read from `.osu` metadata: unsubmitted (local-only) maps
-  have no ID, so their links degrade to a search URL; ancillary files such as
-  `.osg` are not synced.
-- The online lookup depends on a third-party mirror and only finds maps that
-  were submitted to the official site.
-- The GUI text is currently Chinese-only; an English UI is on the roadmap
-  (contributions welcome).
+- 导入前必须**完全退出** osu!（游戏退出时会重写 `scores.db`）。
+- 只支持 osu!stable，不支持 lazer。
+- `BeatmapSetID` 读自 `.osu` 元数据：未提交官网的本地自制谱没有编号，
+  链接会退化为按曲名搜索；`.osg` 等附属文件不同步。
+- 联网反查依赖第三方镜像，且只能查到提交过官网的谱面。
+- 界面文案目前只有中文，英文界面在计划中（欢迎 PR）。
 
-## License
+## 许可证
 
-[GPL-3.0](LICENSE) — Copyright (C) 2026 osu-stable-score-sync contributors.
+[GPL-3.0](LICENSE) —— Copyright (C) 2026 osu-stable-score-sync contributors
 
-The "osu!" name is used to describe compatibility only; this project is not
-endorsed by, nor affiliated with, ppy Pty Ltd.
+"osu!" 名称仅用于说明兼容对象；本项目与 ppy Pty Ltd 无任何隶属或背书关系。
 
-## Acknowledgements
+## 致谢
 
-- [catboy.best](https://catboy.best) — community mirror used by the optional lookup
-- ppy's [legacy database file structure](https://github.com/ppy/osu/wiki/Legacy-database-file-structure)
-  wiki page — the basis of the `scores.db` parser
+- [catboy.best](https://catboy.best) —— 可选联网反查使用的社区镜像
+- ppy 官方 wiki 的 [Legacy database file structure](https://github.com/ppy/osu/wiki/Legacy-database-file-structure)
+  —— `scores.db` 解析器的格式依据
