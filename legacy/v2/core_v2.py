@@ -1,0 +1,431 @@
+# -*- coding: utf-8 -*-
+"""业务编排层（v2）：把各个模块拼成界面能直接调用的几个动作。
+
+界面层（osu_score_sync_v2.py）只调用这里的函数，不直接碰文件，
+这样「会写盘的地方」只有一处，便于审查。
+
+对外动作：
+    inspect_osu_folder()  读一个 osu! 目录的状态（只读）
+    export_scores()       导出成绩包
+    prepare_import()      预演融合（只读）
+    execute_import()      真正写盘（备份 -> 原子写 -> 复制回放 -> 校验）
+
+v2 相对 v1 的变化：
+    * scores.db 解析改用 osu_db_v2（修复 mods 之后字符串字段的读取）；
+    * 解析失败时，错误文本里带文件路径 / 大小 / 版本 / 出错位置 / 十六进制上下文，
+      界面会弹出「可复制」的对话框，不再需要用户手抄。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import safety_v2 as safety
+from beatmaps_v2 import BeatmapIndex, Md5Cache, scan_beatmaps
+from merge_v2 import (
+    CONFLICT_KEEP_TARGET,
+    FilterOptions,
+    MergePlan,
+    apply_plan,
+    build_plan,
+)
+from osu_db_v2 import Score, ScoresDb, build_scores_db, parse_scores_db, read_scores_db
+from pack_v2 import (
+    ExportResult,
+    LoadedPack,
+    export_pack,
+    extract_pack,
+    load_pack,
+)
+
+__all__ = [
+    "OsuFolderInfo",
+    "ImportOutcome",
+    "inspect_osu_folder",
+    "build_beatmap_index",
+    "export_scores",
+    "prepare_import",
+    "execute_import",
+    "reload_db",
+]
+
+
+@dataclass
+class OsuFolderInfo:
+    """一个 osu! 目录的只读体检结果。"""
+
+    folder: str
+    ok: bool = False
+    error: str = ""            # 完整错误文本（可能多行，界面用可复制对话框展示）
+    db: Optional[ScoresDb] = None
+    player: str = ""
+    build: str = ""
+    replay_count: int = 0
+    process_state: str = "unknown"
+    writable_issue: str = ""
+
+    @property
+    def error_head(self) -> str:
+        """错误文本的第一行：给只能显示单行的徽章用。"""
+        return self.error.splitlines()[0] if self.error else ""
+
+    @property
+    def score_count(self) -> int:
+        return self.db.score_count() if self.db is not None else 0
+
+    @property
+    def beatmap_count(self) -> int:
+        return self.db.beatmap_count() if self.db is not None else 0
+
+    @property
+    def process_text(self) -> str:
+        return {
+            "running": "osu! 正在运行（导入前必须先关闭游戏）",
+            "not_running": "osu! 未运行（可以安全写入）",
+            "unknown": "无法确认 osu! 是否在运行（为安全起见，导入前请手动确认）",
+        }.get(self.process_state, "状态未知")
+
+    @property
+    def badge_text(self) -> str:
+        if not self.ok:
+            return self.error_head or "未识别"
+        return "%d 条成绩 · %d 个谱面 · %d 个回放 · 玩家 %s · 构建 %s · db 版本 %s" % (
+            self.score_count,
+            self.beatmap_count,
+            self.replay_count,
+            self.player or "未知",
+            self.build or "未知",
+            self.db.version if self.db is not None else "?",
+        )
+
+
+def inspect_osu_folder(folder: str, load_db: bool = True) -> OsuFolderInfo:
+    """检查 osu! 目录是否可用，并读出基本信息。只读，不改任何文件。"""
+    info = OsuFolderInfo(folder=folder)
+    if not folder or not os.path.isdir(folder):
+        info.error = "目录不存在：%s" % folder
+        return info
+
+    db_path = safety.scores_db_path(folder)
+    if not os.path.isfile(db_path):
+        info.error = "这个目录里没有 scores.db，不是 osu!stable 的安装目录：%s" % folder
+        return info
+
+    info.build = safety.read_osu_build(folder)
+    info.process_state = safety.check_osu_running()
+
+    replay_dir = safety.replay_dir_path(folder)
+    if os.path.isdir(replay_dir):
+        try:
+            info.replay_count = sum(
+                1 for name in os.listdir(replay_dir) if name.lower().endswith(".osr")
+            )
+        except OSError:
+            info.replay_count = 0
+
+    if load_db:
+        try:
+            info.db = read_scores_db(db_path)
+        except Exception as exc:  # noqa: BLE001  解析失败要把完整文本交给界面
+            info.error = "scores.db 解析失败：\n%s\nosu! 构建：%s" % (
+                exc, info.build or "未知",
+            )
+            return info
+        info.player = info.db.main_player()
+
+    info.ok = True
+    return info
+
+
+def reload_db(folder: str) -> ScoresDb:
+    return read_scores_db(safety.scores_db_path(folder))
+
+
+def build_beatmap_index(folder: str, cache_path: str, progress=None,
+                        should_cancel=None) -> BeatmapIndex:
+    """扫描 Songs 目录建立 md5 -> 谱面名 的索引（带缓存）。"""
+    cache = Md5Cache(cache_path)
+    songs_dir = os.path.join(folder, "Songs")
+    if not os.path.isdir(songs_dir):
+        # 有些用户把 BeatmapDirectory 指到别处，此时只能退化到「没有谱面名」
+        return BeatmapIndex()
+    return scan_beatmaps(songs_dir, cache=cache, progress=progress,
+                         should_cancel=should_cancel)
+
+
+# --------------------------------------------------------------------------- #
+# 导出
+# --------------------------------------------------------------------------- #
+def export_scores(
+    folder: str,
+    db: ScoresDb,
+    scores: Sequence[Score],
+    output_dir: str,
+    pack_name: str,
+    include_replays: bool,
+    player_name: str = "",
+    scope: str = "all",
+    v1_compat: bool = True,
+    progress=None,
+    should_cancel=None,
+) -> ExportResult:
+    """导出成绩包（zip）。v1_compat=True 时用旧版工具也能读的编码写空字符串。"""
+    info = inspect_osu_folder(folder, load_db=False)
+    return export_pack(
+        db=db,
+        scores=scores,
+        output_dir=output_dir,
+        pack_name=pack_name,
+        player_name=player_name or info.player,
+        osu_path=folder,
+        osu_build=info.build,
+        replay_dir=safety.replay_dir_path(folder),
+        include_replays=include_replays,
+        scope=scope,
+        v1_compat=v1_compat,
+        progress=progress,
+        should_cancel=should_cancel,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 导入
+# --------------------------------------------------------------------------- #
+@dataclass
+class ImportOutcome:
+    """一次导入执行后的结果。"""
+
+    success: bool
+    added: int = 0
+    replaced: int = 0
+    replays_copied: int = 0
+    replays_failed: List[Tuple[str, str]] = field(default_factory=list)
+    backup_path: str = ""
+    final_total: int = 0
+    message: str = ""
+    warnings: List[str] = field(default_factory=list)
+
+
+def prepare_import(
+    pack: LoadedPack,
+    folder: str,
+    filters: Optional[FilterOptions] = None,
+    conflict_policy: str = CONFLICT_KEEP_TARGET,
+    beatmaps: Optional[BeatmapIndex] = None,
+) -> MergePlan:
+    """预演：只读目标库 + 计算计划，不写任何文件。"""
+    target = reload_db(folder)
+    known = None
+    if beatmaps is not None and len(beatmaps) > 0:
+        known = set()
+        for _md5, _scores in target.groups:
+            if beatmaps.get(_md5) is not None:
+                known.add(_md5)
+    plan = build_plan(
+        source=pack.db,
+        target=target,
+        filters=filters or FilterOptions(),
+        conflict_policy=conflict_policy,
+        replay_source_dir=pack.replay_dir,
+        target_replay_dir=safety.replay_dir_path(folder),
+        fill_missing_replays=True,
+        known_beatmaps=known,
+    )
+    return plan
+
+
+def execute_import(
+    pack: LoadedPack,
+    folder: str,
+    plan: MergePlan,
+    progress=None,
+    should_cancel=None,
+) -> ImportOutcome:
+    """真正写盘。顺序：进程检查 -> 重算计划 -> 备份 -> 原子写 -> 校验 -> 复制回放。"""
+    outcome = ImportOutcome(success=False)
+
+    # ---- 0. 前置检查（任何一项不过都不写盘） --------------------------- #
+    process_state = safety.check_osu_running()
+    if process_state == "running":
+        outcome.message = "osu! 正在运行，请先完全退出游戏再导入（否则成绩会被游戏覆盖）。"
+        return outcome
+    if process_state == "unknown":
+        outcome.warnings.append(
+            "无法确认 osu! 是否在运行，已按「未运行」继续。若导入后成绩没变化，请关闭游戏后重试。"
+        )
+
+    db_path = safety.scores_db_path(folder)
+    if not os.path.isfile(db_path):
+        outcome.message = "找不到 scores.db：%s" % db_path
+        return outcome
+
+    write_issue = safety.probe_writable(os.path.dirname(db_path))
+    if write_issue:
+        outcome.message = write_issue
+        return outcome
+
+    if plan.is_noop:
+        outcome.success = True
+        outcome.message = "没有任何需要写入的内容（成绩已全部存在）。"
+        outcome.final_total = plan.target_total
+        return outcome
+
+    # ---- 1. 重新读目标库并重算计划，避免预览后目标被改动 --------------- #
+    try:
+        current_target = reload_db(folder)
+    except Exception as exc:  # noqa: BLE001
+        outcome.message = "重新读取目标 scores.db 失败：\n%s" % exc
+        return outcome
+
+    fresh_plan = build_plan(
+        source=pack.db,
+        target=current_target,
+        filters=_filters_from_plan(plan),
+        conflict_policy=plan.conflict_policy,
+        replay_source_dir=pack.replay_dir,
+        target_replay_dir=safety.replay_dir_path(folder),
+        fill_missing_replays=True,
+    )
+    if fresh_plan.is_noop:
+        outcome.success = True
+        outcome.message = "目标库已是最新，没有需要写入的内容。"
+        outcome.final_total = fresh_plan.target_total
+        return outcome
+
+    # ---- 1.5 只补回放、db 不用改的情况：不备份、不重写 scores.db ------- #
+    # 此时新增/覆盖都是 0，只有 replay_actions 非空。重写 db 纯属多余，
+    # 还会平白产生一份备份并触碰用户文件。
+    if fresh_plan.new_count == 0 and fresh_plan.replace_count == 0:
+        copied, failed = _copy_replays(
+            fresh_plan, folder, progress=progress, should_cancel=should_cancel
+        )
+        outcome.replays_copied = copied
+        outcome.replays_failed = failed
+        outcome.final_total = current_target.score_count()
+        outcome.success = copied > 0 or not failed
+        if copied and not failed:
+            outcome.message = "成绩已在目标库中，本次只补充了 %d 个回放文件。" % copied
+        elif copied and failed:
+            outcome.message = "补充了 %d 个回放，另有 %d 个失败。" % (copied, len(failed))
+        else:
+            outcome.message = "没有可补充的回放文件。"
+            outcome.success = True
+        return outcome
+
+    # ---- 2. 备份（失败就中止，原文件一个字节都不动） ------------------- #
+    try:
+        outcome.backup_path = safety.backup_scores_db(folder)
+    except Exception as exc:  # noqa: BLE001
+        outcome.message = "备份失败，已中止导入：%s" % exc
+        return outcome
+
+    # ---- 3. 计算新内容并序列化 ---------------------------------------- #
+    try:
+        merge_result = apply_plan(current_target, fresh_plan)
+        payload = build_scores_db(merge_result.db)
+    except Exception as exc:  # noqa: BLE001
+        outcome.message = "生成新的 scores.db 失败，已中止（原文件未改动）：%s" % exc
+        return outcome
+
+    # ---- 4. 写盘前自检：能不能被解析回来 ------------------------------ #
+    try:
+        check = parse_scores_db(payload)
+    except Exception as exc:  # noqa: BLE001
+        outcome.message = "新数据自检失败，已中止（原文件未改动）：\n%s" % exc
+        return outcome
+
+    expected_total = current_target.score_count() + merge_result.added + merge_result.replaced
+    if check.score_count() != expected_total:
+        outcome.message = (
+            "自检条数不符（期望 %d，实际 %d），已中止（原文件未改动）。"
+            % (expected_total, check.score_count())
+        )
+        return outcome
+
+    # ---- 5. 原子写入 --------------------------------------------------- #
+    try:
+        safety.atomic_write_bytes(db_path, payload)
+    except Exception as exc:  # noqa: BLE001
+        outcome.message = "写入 scores.db 失败：%s\n备份文件：%s" % (exc, outcome.backup_path)
+        return outcome
+
+    # ---- 6. 写后校验 --------------------------------------------------- #
+    try:
+        verify = reload_db(folder)
+    except Exception as exc:  # noqa: BLE001
+        outcome.message = (
+            "写入后无法读回 scores.db：\n%s\n请用备份还原：%s" % (exc, outcome.backup_path)
+        )
+        return outcome
+
+    if verify.score_count() != expected_total:
+        outcome.message = (
+            "写入后校验失败（期望 %d 条，实际 %d 条）。请用备份还原：%s"
+            % (expected_total, verify.score_count(), outcome.backup_path)
+        )
+        return outcome
+
+    outcome.added = merge_result.added
+    outcome.replaced = merge_result.replaced
+    outcome.final_total = verify.score_count()
+
+    # ---- 7. 复制回放（失败只记录，不影响成绩已写入的事实） ------------- #
+    if fresh_plan.replay_actions:
+        outcome.replays_copied, outcome.replays_failed = _copy_replays(
+            fresh_plan, folder, progress=progress, should_cancel=should_cancel
+        )
+
+    outcome.success = True
+    outcome.message = "导入完成。"
+    return outcome
+
+
+def _filters_from_plan(plan: MergePlan) -> FilterOptions:
+    """从计划里取回原始过滤条件。
+
+    必须取回真实条件：若退化成「不过滤」，会把用户排除掉的成绩也写进去。
+    """
+    if isinstance(plan.filters, FilterOptions):
+        return plan.filters
+    return FilterOptions()
+
+
+def _copy_replays(
+    plan: MergePlan,
+    folder: str,
+    progress=None,
+    should_cancel=None,
+) -> Tuple[int, List[Tuple[str, str]]]:
+    target_dir = safety.replay_dir_path(folder)
+    os.makedirs(target_dir, exist_ok=True)
+
+    copied = 0
+    failed: List[Tuple[str, str]] = []
+    total = len(plan.replay_actions)
+
+    for index, action in enumerate(plan.replay_actions, start=1):
+        if should_cancel is not None and should_cancel():
+            break
+        destination = os.path.join(target_dir, action.target_name)
+        try:
+            if os.path.exists(destination):
+                # 双保险：目标已存在就换个名字，绝不覆盖用户已有回放
+                stem, ext = os.path.splitext(action.target_name)
+                counter = 1
+                while os.path.exists(destination):
+                    destination = os.path.join(
+                        target_dir, "%s_sync%d%s" % (stem, counter, ext)
+                    )
+                    counter += 1
+            shutil.copy2(action.source_path, destination)
+            copied += 1
+        except OSError as exc:
+            failed.append((action.target_name, str(exc)))
+        if progress is not None and (index % 20 == 0 or index == total):
+            progress(index, total, action.target_name)
+
+    return copied, failed

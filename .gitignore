@@ -1,0 +1,14 @@
+# Runtime artifacts — they contain YOUR play data, never commit them
+cache/
+logs/
+
+# Exported score packs
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS / editor noise
+Thumbs.db
+.DS_Store
