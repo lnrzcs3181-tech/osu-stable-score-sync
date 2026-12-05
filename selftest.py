@@ -16,16 +16,29 @@
     8. 备份 / 还原
     9. 执行融合 core.execute_import：三种冲突策略都能真正写盘
     10. 取消谱面扫描：不删缓存、不返回半截索引
+    11. 路径记忆、解析缓存、增量扫描、分页搜索和跨页选择
+    12. 隐藏的 Tk 窗口、五万条合成成绩解析与单页刷新
 """
 
 from __future__ import annotations
 
 import os
+import datetime as dt
+import hashlib
+import json
 import random
 import shutil
 import struct
 import sys
+import tempfile
+import threading
+import time
 import traceback
+from pathlib import Path
+from unittest import mock
+
+# 从只读发布目录直接运行自测时，所有运行产物都留在系统临时目录。
+sys.dont_write_bytecode = True
 
 import osu_db as osudb
 import safety as safety
@@ -43,6 +56,12 @@ from osu_db import Score, ScoresDb, build_scores_db, parse_scores_db
 PASS = 0
 FAIL = 0
 FAILURES = []
+SECTIONS = []
+
+
+def section(number, title):
+    SECTIONS.append(number)
+    print("\n[%d] %s" % (number, title))
 
 
 def temp_dir(prefix):
@@ -110,9 +129,22 @@ def make_db(scores, version=20260924):
     return ScoresDb(version=version, groups=[(k, groups[k]) for k in order])
 
 
+def make_performance_db(count):
+    """两个玩家、500 个谱面，分别在最近一天、十天前、四十天前游玩的成绩。"""
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    start_ticks = osudb.datetime_to_ticks(now)
+    day = 86400 * 10_000_000
+    return make_db([
+        make_score(beatmap="%032x" % (i % 500),
+                   ticks=start_ticks - (0, 10, 40)[i % 3] * day - i * 10_000_000,
+                   score=10000 + i, player=("TestAlpha", "TestBeta")[i % 2])
+        for i in range(count)
+    ])
+
+
 # --------------------------------------------------------------------------- #
 def test_roundtrip():
-    print("\n[1] scores.db 序列化 round-trip")
+    section(1, "scores.db 序列化 round-trip")
     scores = []
     for index in range(40):
         scores.append(
@@ -154,7 +186,7 @@ def test_roundtrip():
 
 
 def test_extra_string_forms():
-    print("\n[2] extra_string 两种编码混合（v1 的 bug 场景）")
+    section(2, "extra_string 两种编码混合（v1 的 bug 场景）")
     # 模拟本机真实库：同一条成绩流里既有 0x0B 0x00 也有 0x00
     forms = ["0b00", "00"]
     scores = []
@@ -187,7 +219,7 @@ def test_extra_string_forms():
 
 
 def test_tp_and_online_id():
-    print("\n[3] Target Practice double / online score id")
+    section(3, "Target Practice double / online score id")
     tp = make_score(mods=osudb.MOD_TARGET_PRACTICE,
                     tp_extra=struct.pack("<d", 0.9876))
     payload = build_scores_db(make_db([tp]))
@@ -217,7 +249,7 @@ def test_tp_and_online_id():
 
 
 def test_error_quality():
-    print("\n[4] 报错文本质量（组号/条号/偏移/十六进制上下文）")
+    section(4, "报错文本质量（组号/条号/偏移/十六进制上下文）")
     # 构造一个会在第 3 条成绩中途坏掉的数据
     scores = [make_score(ticks=638_000_000_000_000_000 + i * 10_000_000,
                          beatmap="b" * 32, extra_form=("0b00" if i else "00"))
@@ -244,7 +276,7 @@ def test_error_quality():
 
 
 def test_replay_name():
-    print("\n[5] 回放文件名规则")
+    section(5, "回放文件名规则")
     ticks = 638_990_289_713_673_718
     expected = "00128f17d32484eae1ac0ee96e850bfe-134079057713673718.osr"
     actual = osudb.replay_filename_for("00128f17d32484eae1ac0ee96e850bfe", ticks)
@@ -255,7 +287,7 @@ def test_replay_name():
 
 
 def test_accuracy_and_mods():
-    print("\n[6] 准确率 / mods 文本")
+    section(6, "准确率 / mods 文本")
     mania = make_score(counts=(200, 15, 1, 98, 64, 2))
     value = mania.accuracy
     check("mania 准确率在 0~100", 0.0 <= value <= 100.0, "%.2f" % value)
@@ -271,7 +303,7 @@ def test_accuracy_and_mods():
 
 
 def test_merge_basic():
-    print("\n[7] 融合：新增 / 重复 / 冲突 / 过滤")
+    section(7, "融合：新增 / 重复 / 冲突 / 过滤")
     base = make_score(beatmap="b" * 32, ticks=1000, score=500)
     target = make_db([base])
 
@@ -319,7 +351,7 @@ def test_merge_basic():
 
 
 def test_merge_edge():
-    print("\n[8] 融合边界")
+    section(8, "融合边界")
     # 源自身有重复键
     dup_a = make_score(beatmap="e" * 32, ticks=5000, score=100)
     dup_b = make_score(beatmap="e" * 32, ticks=5000, score=100)
@@ -357,7 +389,7 @@ def test_merge_edge():
 
 
 def test_v1_compat_export():
-    print("\n[9] v1 兼容导出（旧版工具也能读的编码）")
+    section(9, "v1 兼容导出（旧版工具也能读的编码）")
     scores = [
         make_score(beatmap="1" * 32, ticks=100, score=1000, extra_form="0b00"),
         make_score(beatmap="1" * 32, ticks=200, score=2000, extra_form="00"),
@@ -455,7 +487,7 @@ def _raises(func) -> bool:
 
 
 def test_export_import_flow():
-    print("\n[10] 导出 -> 读取 -> 融合 端到端")
+    section(10, "导出 -> 读取 -> 融合 端到端")
     import pack as pack
     work = temp_dir("osu_selftest_")
     try:
@@ -474,7 +506,7 @@ def test_export_import_flow():
         check("导出文件存在", os.path.isfile(result.path), result.path)
         check("导出 3 条", result.score_count == 3, result.score_count)
 
-        root = pack.extract_pack(result.path)
+        root = pack.extract_pack(result.path, os.path.join(work, "extracted"))
         loaded = pack.load_pack(root)
         check("读回 3 条", loaded.db.score_count() == 3, loaded.db.score_count())
         check("读回 2 个谱面", loaded.db.beatmap_count() == 2, loaded.db.beatmap_count())
@@ -503,7 +535,7 @@ def test_export_import_flow():
 
 
 def test_beatmap_info():
-    print("\n[11] 谱面信息：导出附带 / 读取 / 缺失解析 / 链接生成")
+    section(11, "谱面信息：导出附带 / 读取 / 缺失解析 / 链接生成")
     import core as core
     import pack as pack
     work = temp_dir("osu_selftest_beatmapinfo_")
@@ -527,7 +559,7 @@ def test_beatmap_info():
         )
         check("导出成功", os.path.isfile(result.path))
 
-        root = pack.extract_pack(result.path)
+        root = pack.extract_pack(result.path, os.path.join(work, "extracted"))
         loaded = pack.load_pack(root)
         check("schema 2", loaded.manifest.schema == 2, loaded.manifest.schema)
         check("has_beatmap_info", loaded.manifest.has_beatmap_info)
@@ -606,7 +638,7 @@ class _MemoryLookupCache:
 
 
 def test_beatmapset_helpers():
-    print("\n[12] 谱面集链接 / 模式名 / md5_set")
+    section(12, "谱面集链接 / 模式名 / md5_set")
     from beatmaps import (
         beatmap_url,
         beatmapset_search_url,
@@ -629,7 +661,7 @@ def test_beatmapset_helpers():
 
 
 def test_backup_restore():
-    print("\n[13] 备份 / 还原")
+    section(13, "备份 / 还原")
     import safety as safety
     work = temp_dir("osu_selftest_bak_")
     try:
@@ -645,7 +677,8 @@ def test_backup_restore():
         # 改动原文件，再还原
         with open(db_path, "wb") as handle:
             handle.write(build_scores_db(make_db([make_score(ticks=2)])))
-        safety.restore_backup(work, backup)
+        with mock.patch.object(safety, "check_osu_running", return_value="stopped"):
+            safety.restore_backup(work, backup)
         check("还原后内容与备份一致", safety.file_md5(db_path) == safety.file_md5(backup))
 
         backups = safety.list_backups(work)
@@ -660,13 +693,9 @@ def test_execute_import_conflict():
     回归用例：曾在「用成绩包覆盖」策略下算错期望条数（覆盖是原地替换、不增加
     条数），导致写前自检必定失败、功能完全不可用。
     """
-    print("\n[14] 执行融合：三种冲突策略都真正落到磁盘")
+    section(14, "执行融合：三种冲突策略都真正落到磁盘")
     import core as core
     import pack as pack
-    if safety.check_osu_running() == "running":
-        print("  [SKIP] osu! 正在运行，跳过写库用例；关掉游戏后再跑一次自测。")
-        return
-
     work = temp_dir("osu_selftest_exec_")
     try:
         source = make_db([make_score(beatmap="3" * 32, ticks=500, score=7777)])
@@ -675,7 +704,7 @@ def test_execute_import_conflict():
             pack_name="exec_pack", player_name="Tester", osu_path="X:\\fake",
             osu_build="b1", replay_dir=None, include_replays=False,
         )
-        pack_root = pack.extract_pack(exported.path)
+        pack_root = pack.extract_pack(exported.path, os.path.join(work, "extracted"))
         loaded = pack.load_pack(pack_root)
 
         cases = (
@@ -691,7 +720,8 @@ def test_execute_import_conflict():
                 handle.write(build_scores_db(target_db))
 
             plan = build_plan(loaded.db, target_db, conflict_policy=policy)
-            outcome = core.execute_import(loaded, folder, plan)
+            with mock.patch.object(safety, "check_osu_running", return_value="stopped"):
+                outcome = core.execute_import(loaded, folder, plan)
             after = core.reload_db(folder)
             totals = [s.total_score for _md5, items in after.groups for s in items]
 
@@ -707,7 +737,7 @@ def test_execute_import_conflict():
 
 def test_scan_cancel_keeps_cache():
     """取消谱面扫描：不能删缓存，也不能把半截索引当完整结果（P1-3 回归）。"""
-    print("\n[15] 取消谱面扫描：缓存不丢、不返回半截索引")
+    section(15, "取消谱面扫描：缓存不丢、不返回半截索引")
     import beatmaps as bm
 
     work = temp_dir("osu_selftest_scan_")
@@ -739,8 +769,486 @@ def test_scan_cancel_keeps_cache():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_settings_and_parse_cache():
+    section(16, "路径记忆与解析结果缓存")
+    import cache as caches
+    import core as core
+
+    with tempfile.TemporaryDirectory(prefix="osu_v5_cache_") as directory:
+        work = Path(directory)
+        settings = work / "cache" / "settings.json"
+        cache = settings.with_name("scores_db.pkl")
+        folder = work / "osu 中文"
+        folder.mkdir()
+        check("无设置时静默返回空路径", core.load_osu_path(str(settings)) == "")
+        core.save_osu_path(str(settings), str(folder))
+        check("上次路径可往返", core.load_osu_path(str(settings)) == str(folder))
+        saved = json.loads(settings.read_text(encoding="utf-8"))
+        check("设置单独存储，带版本号和绝对路径",
+              saved.get("version") == 1 and saved.get("osu_path") == str(folder))
+        for label, raw in (("损坏 JSON", b"{"), ("损坏编码", b"\xff"),
+                           ("版本不符", b'{"version":99,"osu_path":"x"}')):
+            settings.write_bytes(raw)
+            check(label + " 的设置静默降级", core.load_osu_path(str(settings)) == "")
+
+        blocker = work / "file-instead-of-directory"
+        blocker.touch()
+        core.save_osu_path(str(blocker / "settings.json"), str(folder))
+        check("设置目录不可写仍可使用", core.load_osu_path(str(blocker / "settings.json")) == "")
+        original = build_scores_db(make_db([make_score(ticks=100, score=1234)]))
+        changed = build_scores_db(make_db([make_score(ticks=100, score=4321)]))
+        db_file = folder / "scores.db"
+        db_file.write_bytes(original)
+        with mock.patch.object(safety, "check_osu_running",
+                               side_effect=AssertionError("读取目录不能触发进程检测")) as probe:
+            first = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+            check("读取目录不等待进程检测", first.ok and not probe.called)
+        check("首次解析成功并生成独立缓存", first.db is not None and cache.is_file())
+        with mock.patch.object(caches, "read_scores_db", wraps=caches.read_scores_db) as reader:
+            result = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+            check("命中直接加载且字节保真",
+                  result.ok and not reader.called and build_scores_db(result.db) == original)
+        deferred = work / "cache" / "deferred.pkl"
+        snapshot = core.inspect_osu_folder(str(folder), cache_path=str(deferred),
+                                           defer_cache_write=True)
+        check("首屏可用时可延迟保存解析缓存", snapshot.ok and snapshot.pending_cache_key
+              and not deferred.exists())
+        core.save_parsed_cache(str(deferred), snapshot.pending_cache_key, snapshot.db)
+        with mock.patch.object(caches, "read_scores_db", wraps=caches.read_scores_db) as reader:
+            warm = core.inspect_osu_folder(str(folder), cache_path=str(deferred),
+                                           defer_cache_write=True)
+            check("延后发布的缓存可命中且无需重写", warm.ok and not reader.called
+                  and warm.pending_cache_key is None and build_scores_db(warm.db) == original)
+        before = db_file.stat().st_mtime_ns
+        os.utime(db_file, ns=(before, before + 2_000_000_000))
+        stale = work / "cache" / "stale.pkl"
+        core.save_parsed_cache(str(stale), snapshot.pending_cache_key, snapshot.db)
+        check("延后发布之前源键已变化会放弃旧缓存", not stale.exists())
+        os.utime(db_file, ns=(before, before))
+
+        previous = bytearray(cache.read_bytes())
+        previous[len(caches._MAGIC) - 1] ^= 1
+        cache.write_bytes(previous)
+        with mock.patch.object(caches, "read_scores_db", wraps=caches.read_scores_db) as reader:
+            result = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+            check("旧版本解析缓存回源并更新", result.ok and reader.call_count == 1
+                  and cache.read_bytes().startswith(caches._MAGIC))
+        damaged = bytearray(cache.read_bytes())
+        damaged[-1] ^= 1
+        cache.write_bytes(damaged)
+        with mock.patch.object(caches, "read_scores_db", wraps=caches.read_scores_db) as reader:
+            result = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+            check("内容校验不符时忽略缓存", result.ok and reader.call_count == 1
+                  and build_scores_db(result.db) == original)
+
+        cache.write_bytes(b"truncated test cache")
+        with mock.patch.object(caches, "read_scores_db", wraps=caches.read_scores_db) as reader:
+            result = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+            check("损坏的缓存自动重读源库", result.ok and reader.call_count == 1)
+            result = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+            check("损坏的缓存已被可用缓存覆盖", result.ok and reader.call_count == 1)
+
+        original_stat = db_file.stat()
+        db_file.write_bytes(changed)
+        os.utime(db_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns + 10**9))
+        result = core.inspect_osu_folder(str(folder), cache_path=str(cache))
+        check("文件长度相同但时间变化时重新解析",
+              result.ok and build_scores_db(result.db) == changed)
+        other = work / "other"
+        other.mkdir()
+        other_db = other / "scores.db"
+        other_db.write_bytes(original)
+        current = db_file.stat()
+        os.utime(other_db, ns=(current.st_atime_ns, current.st_mtime_ns))
+        result = core.inspect_osu_folder(str(other), cache_path=str(cache))
+        check("相同长度和时间的不同绝对路径不共用结果",
+              result.ok and build_scores_db(result.db) == original)
+        larger = build_scores_db(make_db([make_score(ticks=100), make_score(ticks=200)]))
+        other_db.write_bytes(larger)
+        os.utime(other_db, ns=(current.st_atime_ns, current.st_mtime_ns))
+        result = core.inspect_osu_folder(str(other), cache_path=str(cache))
+        check("文件时间相同但长度变化时重新解析", result.ok and result.db.score_count() == 2)
+        result = core.inspect_osu_folder(str(folder), cache_path=str(blocker / "scores_db.pkl"))
+        check("缓存无法保存时仍可加载数据库", result.ok and build_scores_db(result.db) == changed)
+
+
+def test_scan_metadata():
+    section(17, "冷扫描、热缓存、旧字段补全与中途取消")
+    import beatmaps as bm
+    import concurrent.futures
+
+    with tempfile.TemporaryDirectory(prefix="osu_v5_songs_") as directory:
+        work = Path(directory)
+        songs = work / "Songs"
+        songs.mkdir()
+        expected = {}
+        for i in range(64):
+            raw = ("[General]\nMode:3\n[Metadata]\nArtist:Test\nTitle:Song %d\n"
+                   "Version:Hard\nBeatmapID:%d\nBeatmapSetID:42\n" % (i, 100 + i)).encode()
+            name = "chart_%d.osu" % i
+            (songs / name).write_bytes(raw)
+            expected[name] = hashlib.md5(raw).hexdigest()
+        cache_file = str(work / "cache" / "beatmap_md5.json")
+        with mock.patch("concurrent.futures.ThreadPoolExecutor",
+                        wraps=concurrent.futures.ThreadPoolExecutor) as pool:
+            first = bm.scan_beatmaps(str(songs), cache=bm.Md5Cache(cache_file))
+            check("首次扫描使用 8 个工作线程", pool.call_args == mock.call(max_workers=8))
+        check("冷扫描计算全部原始文件的 md5", first.md5_set() == set(expected.values()))
+        check("冷扫描保留元数据与相对路径",
+              all(first.get(md5).relative_path == name and first.get(md5).mode == 3
+                  for name, md5 in expected.items()))
+        with mock.patch("concurrent.futures.ThreadPoolExecutor",
+                        wraps=concurrent.futures.ThreadPoolExecutor) as pool:
+            warm = bm.scan_beatmaps(str(songs), cache=bm.Md5Cache(cache_file))
+            check("热扫描全部命中且不创建线程池",
+                  warm.cache_hits == 64 and warm.cache_misses == 0 and not pool.called)
+        old = bm.Md5Cache(cache_file)
+        name = "chart_0.osu"
+        entry = old.entries[name]
+        old.update_meta(name, {"Title": "stale title"})
+        old.save()
+        upgraded = bm.scan_beatmaps(str(songs), cache=bm.Md5Cache(cache_file))
+        info = upgraded.get(entry["md5"])
+        check("旧缓存保留 md5，仅增量更新缺失元数据",
+              upgraded.meta_refreshed == 1 and upgraded.cache_misses == 0
+              and info.title == "Song 0" and info.beatmap_id == 100 and info.mode == 3)
+        (songs / name).unlink()
+        cancelled = []
+        try:
+            bm.scan_beatmaps(str(songs), cache=bm.Md5Cache(cache_file),
+                             progress=lambda *args: cancelled.append(True),
+                             should_cancel=lambda: bool(cancelled))
+        except InterruptedError:
+            check("收到进度后取消，中止且不裁剪旧缓存",
+                  bool(cancelled) and name in bm.Md5Cache(cache_file).entries)
+        else:
+            check("收到进度后取消，中止且不裁剪旧缓存", False)
+        bm.scan_beatmaps(str(songs), cache=bm.Md5Cache(cache_file))
+        check("完整扫描才删除失效的缓存条目", name not in bm.Md5Cache(cache_file).entries)
+
+
+def test_write_and_cancel_guards():
+    section(18, "进程检查、导出取消和不可写缓存的回归")
+    import beatmap_lookup as lookup
+    import core as core
+    import pack as pack
+
+    with tempfile.TemporaryDirectory(prefix="osu_v5_guards_") as directory:
+        work = Path(directory)
+        source = make_db([make_score(ticks=900)])
+        db_file = work / "scores.db"
+        original = build_scores_db(make_db([make_score(ticks=300)]))
+        db_file.write_bytes(original)
+        backup = work / "valid.bak"
+        backup.write_bytes(build_scores_db(source))
+        with mock.patch.object(safety, "check_osu_running", return_value="running"):
+            try:
+                safety.restore_backup(str(work), str(backup))
+                check("游戏运行时拒绝还原", False)
+            except RuntimeError:
+                check("游戏运行时拒绝还原", db_file.read_bytes() == original)
+            outcome = core.execute_import(None, str(work), None)
+            check("实际融合写入仍检查进程", not outcome.success and db_file.read_bytes() == original)
+
+        try:
+            pack.export_pack(db=source, scores=list(source.all_scores()), output_dir=str(work),
+                             pack_name="cancelled", player_name="Tester", should_cancel=lambda: True)
+            check("导出取消不生成成绩包", False)
+        except InterruptedError:
+            check("导出取消不生成成绩包", not list(work.glob("*.zip")))
+        lookup_cache = lookup.LookupCache(str(db_file / "lookup.json"))
+        key = "a" * 32
+        lookup_cache.put(lookup.BeatmapLookupResult(md5=key, ok=True, title="Test"))
+        lookup_cache.save()
+        check("反查缓存目录不可写时保留内存结果", lookup_cache.get(key)["title"] == "Test")
+
+
+def test_export_model_and_docs():
+    section(19, "分页边界、筛选、行身份与历史说明")
+    from export_view import ExportView
+
+    scores = list(make_performance_db(605).all_scores())
+    ordered = sorted(scores, key=lambda score: score.ticks, reverse=True)
+    view = ExportView(reversed(scores))
+    check("首页按时间倒序，最多 300 行", view.page_count == 3 and view.page_scores() == ordered[:300])
+    view.page = 1
+    check("中间页无遗漏、无重复", view.page_scores() == ordered[300:600])
+    view.page = 2
+    check("不足一页的尾页切片正确", view.page_scores() == ordered[600:])
+    view.select_filtered(True)
+    check("全选跨越当前页并使用成绩身份", view.selected == {score.key for score in scores})
+    view.apply_filter(view.matches("days7", "ALpha"))
+    expected = [score for score in ordered if score.player == "TestAlpha"
+                and score.ticks >= ordered[0].ticks - 7 * 86400 * 10_000_000]
+    check("时间范围与大小写无关的玩家搜索叠加", view.page == 0 and view.filtered == expected)
+    view.select_filtered(False)
+    chosen, removed = view.chosen_scores()
+    check("全不选只取消当前筛选，导出仍包含其他页和范围",
+          removed == 0 and {score.key for score in chosen} ==
+          ({s.key for s in scores} - {s.key for s in expected}))
+    index = BeatmapIndex()
+    md5 = ordered[0].beatmap_md5
+    index.add(BeatmapInfo(md5=md5, artist="Fuzzy", title="Tést Song",
+                          version="Hard", creator="", relative_path=""))
+    view.apply_filter(view.matches("all", "tÉST", index))
+    check("谱面标题支持不区分大小写的子串搜索",
+          view.filtered == [score for score in ordered if score.beatmap_md5 == md5])
+    view.selected.add(("absent", 123))
+    _, removed = view.chosen_scores()
+    check("导出前清理已失效身份", removed == 1 and ("absent", 123) not in view.selected)
+    view.apply_filter(view.matches("all", "no such player or title"))
+    check("空筛选保持有效页码", view.page == 0 and view.page_count == 1 and view.page_scores() == [])
+    check("刚好整页不会多一个尾页", ExportView(ordered[:600]).page_count == 2)
+    copies = ExportView([make_score(ticks=7, score=1), make_score(ticks=7, score=2)])
+    copies.select_filtered(True)
+    check("同一身份的重复记录一起勾选并如实计数", copies.selected_count == 2
+          and len(copies.selected) == 1 and len(copies.chosen_scores()[0]) == 2)
+
+    here = Path(__file__).resolve().parent
+    history = (here / "docs" / "release-notes-v4.zh.md").read_text(encoding="utf-8")
+    check("v4 历史记录保留原验证数字", "117 通过 / 0 失败" in history)
+    readme_path = here / "README_v5.md"
+    if not readme_path.is_file():
+        readme_path = here / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    check("说明保留 v1 兼容编码及写入后校验的边界", "v1 兼容" in readme
+          and "原子替换" in readme and "任何一步失败都不动原文件" not in readme)
+
+
+def wait_for_ui(root, predicate, description, timeout=12):
+    """轮询真实 Tk 事件队列，带超时，避免用固定等待掩盖回调错误。"""
+    end = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= end:
+            raise AssertionError("等待超时：" + description)
+        root.update()
+        time.sleep(0.002)
+
+
+def widgets_inside(parent):
+    for child in parent.winfo_children():
+        yield child
+        yield from widgets_inside(child)
+
+
+def test_gui_performance():
+    section(20, "隐藏 Tk 窗口与 50000 条成绩")
+    import tkinter as tk
+    from tkinter import ttk
+    import core as core
+    import osu_score_sync as gui
+
+    with tempfile.TemporaryDirectory(prefix="osu_v5_gui_") as directory:
+        work = Path(directory)
+        folder = work / "osu"
+        folder.mkdir()
+        cache_dir = work / "cache"
+        settings = str(cache_dir / "settings.json")
+        log_dir = str(work / "logs")
+        # 先验证失效的记忆路径不会弹窗或自动加载另一个安装。
+        core.save_osu_path(settings, str(work / "removed installation"))
+        with mock.patch.object(gui, "LOG_DIR", log_dir), mock.patch.object(gui, "show_error") as error, \
+                mock.patch.object(safety, "check_osu_running", return_value="stopped"):
+            root = tk.Tk()
+            root.withdraw()
+            app = gui.SyncApp(root, cache_dir=str(cache_dir))
+            try:
+                wait_for_ui(root, lambda: "失效" in app.status.cget("text"), "过期路径提示")
+                check("失效路径启动时留空且无错误弹窗",
+                      not app.folder.get() and app.db is None and not error.called)
+                (folder / "scores.db").write_bytes(build_scores_db(make_db([make_score()])))
+                app.folder.set(str(folder))
+                app._load_folder()
+                wait_for_ui(root, lambda: app.db is not None, "首次手动成功读取")
+                check("手动读取成功立即记住目录", core.load_osu_path(settings) == str(folder))
+                broken = work / "broken"
+                broken.mkdir()
+                (broken / "scores.db").write_bytes(b"bad data")
+                app.current_plan = object()
+                app.folder.set(str(broken))
+                app._load_folder()
+                wait_for_ui(root, lambda: app.folder_info is not None and not app.folder_info.ok,
+                            "损坏的测试库读取失败")
+                check("换目录使旧计划失效，解析失败不会覆盖上次成功的路径",
+                      app.current_plan is None and core.load_osu_path(settings) == str(folder))
+            finally:
+                app.shutdown()
+                root.destroy()
+
+        db_file = folder / "scores.db"
+        raw = build_scores_db(make_performance_db(50000))
+        db_file.write_bytes(raw)
+        start = time.perf_counter()
+        parsed = parse_scores_db(raw)
+        elapsed = time.perf_counter() - start
+        print("       50000 条 scores.db 直接解析 %.3f s" % elapsed)
+        check("50000 条直接解析小于 3 s", parsed.score_count() == 50000 and elapsed < 3, elapsed)
+        del parsed
+        with mock.patch.object(gui, "LOG_DIR", log_dir), \
+                mock.patch.object(safety, "check_osu_running", return_value="stopped"):
+            root = tk.Tk()
+            root.withdraw()
+            app = gui.SyncApp(root, cache_dir=str(cache_dir))
+            try:
+                tree = app.export_tree
+                wait_for_ui(root, lambda: len(tree.get_children()) == 300, "记忆路径自动读取首屏")
+                wait_for_ui(root, lambda: app.beatmaps is not None, "空 Songs 的后台扫描完成")
+                check("启动自动读取指定目录并显示 300 行",
+                      app.folder.get() == str(folder) and len(app.view.filtered) == 50000)
+                check("4 个工作页、搜索框与翻页控件存在",
+                      len(app.notebook.tabs()) == 4 and isinstance(app.search_entry, ttk.Entry)
+                      and app.prev_button.winfo_exists() and app.next_button.winfo_exists())
+                buttons = {str(w.cget("text")): w for w in widgets_inside(root)
+                           if isinstance(w, ttk.Button)}
+                check("目录入口保留浏览和读取，移除自动探测",
+                      "浏览…" in buttons and "读取" in buttons and "自动探测" not in buttons)
+                app._select_all_export(True)
+                wait_for_ui(root, lambda: len(app.view.selected) == 50000, "全选")
+                # 单页基准独立测绘制。先完成冷启动的后台缓存写入和全选引起的绘制。
+                # 有后台工作的端到端翻页在已映射窗口中另测，并记录峰值。
+                wait_for_ui(root, lambda: app.folder_info.pending_cache_key is None
+                            and not any(thread.name == "osu-score-cache"
+                                        for thread in threading.enumerate()), "首屏解析缓存写完")
+                root.update_idletasks()
+                start = time.perf_counter()
+                app.next_button.invoke()
+                root.update_idletasks()
+                elapsed = time.perf_counter() - start
+                rows = tree.get_children()
+                print("       50000 条库在隐藏 Tk 窗口翻页、渲染 300 行 %.3f s" % elapsed)
+                check("50000 条库的单页渲染小于 100 ms", len(rows) == 300 and elapsed < 0.100, elapsed)
+                check("全选后翻页，当前页每行仍勾选", app.view.page == 1 and
+                      all(tree.item(iid, "values")[0] == "☑" for iid in rows))
+                app._toggle_row(rows[0])
+                app.prev_button.invoke()
+                app.next_button.invoke()
+                check("取消一行后前后翻页，仍只有该行未勾选", len(app.view.selected) == 49999
+                      and tree.item(tree.get_children()[0], "values")[0] == "☐")
+                selected = app.view.selected.copy()
+                rows = tree.get_children()
+                index = BeatmapIndex()
+                md5 = app.view.page_scores()[0].beatmap_md5
+                index.add(BeatmapInfo(md5=md5, artist="", title="Indexed Title",
+                                      version="Hard", creator="", relative_path="test.osu"))
+                with mock.patch.object(tree, "insert", wraps=tree.insert) as insert, \
+                        mock.patch.object(tree, "delete", wraps=tree.delete) as delete:
+                    app._on_beatmaps_loaded(index)
+                    root.update_idletasks()
+                    check("后台索引只补可见行且不重建整页",
+                          not insert.called and not delete.called and tree.get_children() == rows
+                          and "Indexed Title" in tree.item(rows[0], "values")[1])
+                check("补名保持页码、勾选且更新缺失标记", app.view.page == 1
+                      and app.view.selected == selected and "missing" not in tree.item(rows[0], "tags")
+                      and any("missing" in tree.item(iid, "tags") for iid in rows))
+                app.search_var.set("TeStBeTa")
+                app.deselect_filtered_button.invoke()
+                check("防抖期间全选与全不选禁用，旧筛选勾选不被误改",
+                      app.select_filtered_button.instate(["disabled"])
+                      and app.deselect_filtered_button.instate(["disabled"])
+                      and app.view.selected == selected)
+                wait_for_ui(root, lambda: len(app.view.filtered) == 25000, "防抖玩家搜索")
+                app.deselect_filtered_button.invoke()
+                wait_for_ui(root, lambda: app.view.selected.isdisjoint(app.view.filtered_keys),
+                            "只取消筛选中的成绩")
+                count = len(app.view.selected)
+                check("搜索后全不选仍保留其他玩家", count in (24999, 25000))
+                check("统计显示全局选择、筛选和总数", str(app.export_count_label.cget("text")) ==
+                      "已选 %d 条（当前筛选 25000 条 / 共 50000 条）" % count)
+
+                # 真实源库移走一条已选成绩；仍停在另一位玩家的筛选页，直接点导出。
+                removed = next(iter(app.view.selected))
+                remaining = [s for s in app.db.all_scores() if s.key != removed]
+                db_file.write_bytes(build_scores_db(make_db(remaining)))
+                with mock.patch.object(gui.messagebox, "askyesno", return_value=False) as confirm:
+                    app._do_export()
+                    wait_for_ui(root, lambda: confirm.called, "核对有效选择并弹出确认框")
+                    check("跨筛选导出确认显示实际有效条数",
+                          "将导出 %d 条" % (count - 1) in str(confirm.call_args))
+                check("导出前剔除真实源库中已消失的一条并在状态栏提示",
+                      removed not in app.view.selected and "1" in str(app.status.cget("text")))
+                app._clear_export_selection()
+                check("清空全部选择不受当前筛选影响", not app.view.selected)
+
+                app.notebook.select(app.tab_import)
+                wait_for_ui(root, lambda: hasattr(app, "import_button"), "打开导入页")
+                app.current_plan = object()
+                app.import_button.configure(state="normal")
+                app._on_conflict_change()
+                check("改冲突策略后旧计划失效且禁止执行",
+                      app.current_plan is None and app.import_button.instate(["disabled"]))
+                app.current_plan = object()
+                filter_button = next(w for w in widgets_inside(app.tab_import)
+                                     if isinstance(w, ttk.Checkbutton)
+                                     and "相同玩家" in str(w.cget("text")))
+                filter_button.invoke()
+                check("改玩家过滤后也需要重新预演", app.current_plan is None)
+                # 后台预演尚未完成时改条件，晚到的计算结果也不能复活旧计划。
+                release_preview = threading.Event()
+                def delayed_preview(**kwargs):
+                    if not release_preview.wait(3):
+                        raise AssertionError("预演未释放")
+                    return mock.Mock(missing_beatmaps=[])
+
+                app.loaded_pack = object()
+                with mock.patch.object(core, "prepare_import", side_effect=delayed_preview):
+                    app._do_preview()
+                    filter_button.invoke()
+                    release_preview.set()
+                    wait_for_ui(root, lambda: not app.runner.busy, "关闭失效后台预演")
+                check("晚到的旧预演结果不能重新启用导入",
+                      app.current_plan is None and app.import_button.instate(["disabled"]))
+
+                app.current_plan = object()
+                app.pack_path.set(str(work / "missing-pack.zip"))
+                with mock.patch.object(gui, "show_error"):
+                    app._load_pack()
+                    wait_for_ui(root, lambda: not app.runner.busy, "换包作废计划")
+                check("换包失败也不能沿用旧包或计划", app.current_plan is None
+                      and app.loaded_pack is None and app.import_button.instate(["disabled"]))
+                app.notebook.select(app.tab_backup)
+                wait_for_ui(root, lambda: hasattr(app, "backup_tree"), "打开备份页")
+                delete_button = next(w for w in widgets_inside(app.tab_backup)
+                                     if isinstance(w, ttk.Button) and w.cget("text") == "删除选中备份")
+                backup = Path(safety.backup_scores_db(str(folder)))
+                app._refresh_backups()
+                wait_for_ui(root, lambda: bool(app.backup_tree.get_children()), "备份列表")
+                app.backup_tree.selection_set(app.backup_tree.get_children()[0])
+                digest = safety.file_md5(str(db_file))
+                with mock.patch.object(gui.messagebox, "askyesno", return_value=False):
+                    delete_button.invoke()
+                check("取消删除备份时文件仍在", backup.exists())
+                with mock.patch.object(gui.messagebox, "askyesno", return_value=True):
+                    delete_button.invoke()
+                    wait_for_ui(root, lambda: not backup.exists() and not app.runner.busy, "删除选中备份")
+                check("确认删除备份只删除备份文件", safety.file_md5(str(db_file)) == digest)
+
+                def wait_for_cancel(runner):
+                    if runner.cancelled.wait(5):
+                        raise InterruptedError()
+                    raise AssertionError("未收到取消信号")
+
+                app._set_busy(True, "测试取消")
+                app.runner.start(wait_for_cancel, on_cancel=app._on_export_cancelled)
+                app.cancel_button.invoke()
+                wait_for_ui(root, lambda: "已取消导出" in app.status.cget("text"), "取消回调")
+                check("后台取消回调会复位界面", not app.runner.busy and app.cancel_button.instate(["disabled"]))
+                with mock.patch.object(gui, "write_error_log") as errors:
+                    def failing_callback(result):
+                        raise ValueError("测试回调异常")
+
+                    app.runner.start(lambda r: 1, on_done=failing_callback)
+                    wait_for_ui(root, lambda: errors.called, "记录回调异常")
+                    received = []
+                    app.runner.start(lambda r: 2, on_done=received.append)
+                    wait_for_ui(root, lambda: bool(received), "异常之后的队列回调")
+                    check("单次回调出错后消息轮询仍在运行", received == [2])
+            finally:
+                app.shutdown()
+                root.destroy()
+
+
 def test_real_db(folder):
-    print("\n[16] 真实库只读校验：%s" % folder)
+    section(21, "真实库只读校验：%s" % folder)
     import safety as safety
     db_path = safety.scores_db_path(folder)
     if not os.path.isfile(db_path):
@@ -768,7 +1276,7 @@ def test_real_db(folder):
 
 def main():
     print("=" * 60)
-    print("osu!stable 成绩同步工具 v1.0.0 自测")
+    print("osu!stable 成绩同步工具 v5 自测")
     print("=" * 60)
     random.seed(20261201)
 
@@ -787,11 +1295,17 @@ def main():
     test_backup_restore()
     test_execute_import_conflict()
     test_scan_cancel_keeps_cache()
+    test_settings_and_parse_cache()
+    test_scan_metadata()
+    test_write_and_cancel_guards()
+    test_export_model_and_docs()
+    test_gui_performance()
 
     if "--real" in sys.argv:
         index = sys.argv.index("--real")
         if index + 1 < len(sys.argv):
             test_real_db(sys.argv[index + 1])
+    check("本次自测段号从 1 连续递增且没有重复", SECTIONS == list(range(1, len(SECTIONS) + 1)))
 
     print("\n" + "=" * 60)
     print("通过 %d 项，失败 %d 项" % (PASS, FAIL))

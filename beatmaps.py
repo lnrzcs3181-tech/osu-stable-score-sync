@@ -12,8 +12,8 @@ scores.db 里只有谱面 md5，既没有歌名也没有 beatmapset 编号。
     本机实测：1521 个 .osu 里 1480 个有有效 BeatmapSetID（其余 41 个是
     本地自制/未提交的谱面，本来就没有官网编号）。
 
-性能：1521 个文件首次全量 md5 约 45 秒，所以必须缓存。
-缓存键用 (相对路径, 大小, mtime)，谱面没变就永不重算。
+v5 首次用八个工作线程读取文件，哈希与元数据共用同一份字节。
+缓存键用 (相对路径, 大小, mtime)，全部命中时只在扫描线程中查缓存。
 v3 新增了 BeatmapSetID 等字段，用 meta_v 标记版本：
     老缓存（meta_v 缺失）只需重新读一遍文本（不重算 md5），避免二次 45 秒。
 """
@@ -23,8 +23,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
+
+from safety import atomic_write_bytes
 
 __all__ = [
     "BeatmapInfo",
@@ -261,10 +264,8 @@ class Md5Cache:
         if directory:
             os.makedirs(directory, exist_ok=True)
         payload = {"version": self.VERSION, "entries": self.entries}
-        tmp_path = self.path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp_path, self.path)
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        atomic_write_bytes(self.path, data)
         self._dirty = False
 
 
@@ -308,15 +309,37 @@ def _to_int(value, default: int = 0) -> int:
         return default
 
 
-def _file_md5(path: str) -> str:
-    digest = hashlib.md5()
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(1 << 20)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+_SECTION_HEADER = re.compile(rb"\[([^\[\]\r\n]*)\][ \t]*(?=[\r\n]|$)")
+
+
+def _read_chart(path, size, known_md5):
+    """整文件的字节用于 md5，只有 General / Metadata 的文本需要解码。"""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(size + 1)
+    except OSError:
+        return None
+    if len(data) != size:
+        return None
+    md5 = known_md5 or hashlib.md5(data).hexdigest()
+    sections = []
+    start = None
+    for header in _SECTION_HEADER.finditer(data):
+        # 标题等字段也可能以 [难度] 结尾。只接受行首（可带 BOM / 空白）的段头。
+        pos = header.start() - 1
+        while pos >= 0 and data[pos] in b" \t":
+            pos -= 1
+        if pos >= 0 and data[pos] not in b"\r\n" and not (pos == 2 and data.startswith(b"\xef\xbb\xbf")):
+            continue
+        if start is not None:
+            sections.append(data[start:header.start()])
+        start = header.start() if header.group(1) in (b"Metadata", b"General") else None
+    if start is not None:
+        sections.append(data[start:])
+    # 非典型文本可含 Unicode 空白/换行；保留 v4 对这些段头的兼容性。
+    if len(sections) < data.count(b"[Metadata]") + data.count(b"[General]"):
+        return md5, _read_metadata(data.decode("utf-8-sig", errors="replace"))
+    return md5, _read_metadata(b"\n".join(sections).decode("utf-8", errors="replace"))
 
 
 class BeatmapIndex:
@@ -379,108 +402,103 @@ class BeatmapIndex:
         return len(self._by_md5)
 
 
+def _check_cancelled(should_cancel):
+    if should_cancel is not None and should_cancel():
+        raise InterruptedError("已取消谱面扫描")
+
+
+def _scan_targets(songs_dir, should_cancel):
+    """scandir 在 Windows 可从目录记录获得大小和时间，无需逐文件额外 stat。"""
+    directories = [(songs_dir, "")]
+    targets = []
+    while directories:
+        _check_cancelled(should_cancel)
+        directory, relative_dir = directories.pop()
+        children = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        relative = os.path.join(relative_dir, entry.name)
+                        if entry.is_dir(follow_symlinks=False):
+                            children.append((entry.path, relative))
+                        elif entry.name.lower().endswith(".osu"):
+                            stat = entry.stat()
+                            if stat.st_size <= _MAX_OSU_BYTES and not entry.is_dir():
+                                targets.append((entry.path, relative, stat.st_size, stat.st_mtime_ns))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        directories.extend(reversed(children))
+    return targets
+
+
 def scan_beatmaps(
     songs_dir: str,
     cache: Optional[Md5Cache] = None,
     progress=None,
     should_cancel=None,
 ) -> BeatmapIndex:
-    """扫描 Songs 目录，建立 md5 -> 谱面信息 的索引。
-
-    progress(done, total, note)  可选回调，用于界面进度条
-    should_cancel()              可选回调，返回 True 时提前结束
-    """
+    """命中时单线程查缓存，仅将需要读文件的工作交给八个线程。"""
     index = BeatmapIndex()
+    _check_cancelled(should_cancel)
     if not os.path.isdir(songs_dir):
         return index
-
-    targets: List[Tuple[str, int, int]] = []  # (绝对路径, size, mtime_ns)
-    for root, _dirs, files in os.walk(songs_dir):
-        for name in files:
-            if not name.lower().endswith(".osu"):
-                continue
-            absolute = os.path.join(root, name)
-            try:
-                stat = os.stat(absolute)
-            except OSError:
-                continue
-            if stat.st_size > _MAX_OSU_BYTES:
-                continue
-            targets.append((absolute, stat.st_size, stat.st_mtime_ns))
-
+    targets = _scan_targets(songs_dir, should_cancel)
     total = len(targets)
-    seen_paths: List[str] = []
+    executor = None
+    try:
+        # 限制排队任务的数量；按遍历顺序收取结果，重复 md5 始终保留第一份。
+        for start in range(0, total, 64):
+            _check_cancelled(should_cancel)
+            batch = []
+            for path, relative, size, mtime_ns in targets[start:start + 64]:
+                entry = cache.get(relative, size, mtime_ns) if cache is not None else None
+                future = None
+                if entry is None or entry["meta"].get("meta_v") != str(_META_VERSION):
+                    if executor is None:
+                        from concurrent.futures import ThreadPoolExecutor
 
-    cancelled = False
-    for done, (absolute, size, mtime_ns) in enumerate(targets, start=1):
-        if should_cancel is not None and should_cancel():
-            cancelled = True
-            break
-        relative = os.path.relpath(absolute, songs_dir)
-        seen_paths.append(relative)
-
-        entry = cache.get(relative, size, mtime_ns) if cache is not None else None
-        general: Dict[str, str] = {}
-
-        if entry is not None and entry.get("meta", {}).get("meta_v") == str(_META_VERSION):
-            index.cache_hits += 1
-            md5 = entry["md5"]
-            meta = entry["meta"]
-        elif entry is not None:
-            # 老缓存：md5 还有效，只是缺 v3 的新字段。
-            # 只重读文本（毫秒级），不重算 md5（45 秒级）。
-            index.cache_hits += 1
-            index.meta_refreshed += 1
-            md5 = entry["md5"]
-            try:
-                with open(absolute, "r", encoding="utf-8-sig", errors="replace") as handle:
-                    meta, general = _read_sections(handle.read())
-            except OSError:
-                meta = entry.get("meta") or {}
-            else:
-                if cache is not None:
-                    cache.update_meta(relative, meta)
-        else:
-            index.cache_misses += 1
-            try:
-                md5 = _file_md5(absolute)
-                with open(absolute, "r", encoding="utf-8-sig", errors="replace") as handle:
-                    meta, general = _read_sections(handle.read())
-            except OSError:
-                continue
-            if cache is not None:
-                cache.put(relative, size, mtime_ns, md5, meta)
-
-        index.add(
-            BeatmapInfo(
-                md5=md5,
-                artist=_pick(meta, "ArtistUnicode", "Artist"),
-                title=_pick(meta, "TitleUnicode", "Title"),
-                version=meta.get("Version", ""),
-                creator=meta.get("Creator", ""),
-                relative_path=relative,
-                beatmap_id=_to_int(meta.get("BeatmapID")),
-                beatmapset_id=_to_int(meta.get("BeatmapSetID")),
-                mode=_to_int(meta.get("Mode"), -1) if meta.get("Mode") else -1,
-            )
-        )
-        index.scanned_files += 1
-
-        if progress is not None and (done % 25 == 0 or done == total):
-            progress(done, total, os.path.basename(absolute))
-
+                        executor = ThreadPoolExecutor(max_workers=8)
+                    future = executor.submit(_read_chart, path, size, entry["md5"] if entry else None)
+                batch.append((relative, size, mtime_ns, entry, future))
+            for done, (relative, size, mtime_ns, entry, future) in enumerate(batch, start + 1):
+                _check_cancelled(should_cancel)
+                if entry is None:
+                    index.cache_misses += 1
+                else:
+                    index.cache_hits += 1
+                if future is None:
+                    md5, meta = entry["md5"], entry["meta"]
+                else:
+                    result = future.result()
+                    if result is None and entry is None:
+                        continue
+                    if entry is not None:
+                        index.meta_refreshed += 1
+                    md5, meta = result if result is not None else (entry["md5"], entry["meta"])
+                    if cache is not None and result is not None:
+                        cache.put(relative, size, mtime_ns, md5, meta)
+                index.add(BeatmapInfo(
+                    md5=md5, artist=_pick(meta, "ArtistUnicode", "Artist"),
+                    title=_pick(meta, "TitleUnicode", "Title"), version=meta.get("Version", ""),
+                    creator=meta.get("Creator", ""), relative_path=relative,
+                    beatmap_id=_to_int(meta.get("BeatmapID")),
+                    beatmapset_id=_to_int(meta.get("BeatmapSetID")),
+                    mode=_to_int(meta.get("Mode"), -1),
+                ))
+                index.scanned_files += 1
+                if progress is not None and (done % 25 == 0 or done == total):
+                    progress(done, total, os.path.basename(relative))
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+    _check_cancelled(should_cancel)
     if cache is not None:
-        if not cancelled:
-            # 取消时不能 prune：没扫到的文件会被当成「已删除」而丢掉缓存
-            cache.prune(seen_paths)
+        cache.prune(relative for _, relative, _, _ in targets)
         try:
             cache.save()
         except OSError:
-            pass  # 缓存写不了不影响主流程
-
-    if cancelled:
-        # 不能把半截索引当完整结果交回去：没扫到的谱面会被 GUI 当成
-        # 「本机缺失」，进而给出错误的下载链接。明确抛取消，调用方保留旧索引。
-        raise InterruptedError("已取消谱面扫描")
-
+            pass
     return index

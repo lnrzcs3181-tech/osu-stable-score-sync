@@ -27,10 +27,12 @@ import os
 import shutil
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
-import beatmap_lookup as lookup
 import safety as safety
+from cache import (
+    SourceKey, load_osu_path, read_cached_db, read_db_for_display, save_osu_path, save_parsed_cache,
+)
 from beatmaps import (
     BeatmapIndex,
     BeatmapInfo,
@@ -48,19 +50,18 @@ from merge import (
     build_plan,
 )
 from osu_db import Score, ScoresDb, build_scores_db, parse_scores_db, read_scores_db
-from pack import (
-    ExportResult,
-    LoadedPack,
-    export_pack,
-    extract_pack,
-    load_pack,
-)
+if TYPE_CHECKING:
+    import beatmap_lookup as lookup
+    from pack import ExportResult, LoadedPack
 
 __all__ = [
     "OsuFolderInfo",
     "ImportOutcome",
     "MissingBeatmap",
     "inspect_osu_folder",
+    "load_osu_path",
+    "save_osu_path",
+    "save_parsed_cache",
     "build_beatmap_index",
     "export_scores",
     "resolve_missing_beatmaps",
@@ -84,6 +85,8 @@ class OsuFolderInfo:
     player: str = ""
     build: str = ""
     replay_count: int = 0
+    replay_names: Set[str] = field(default_factory=set, repr=False)
+    pending_cache_key: Optional[SourceKey] = None
     process_state: str = "unknown"
     writable_issue: str = ""
 
@@ -122,8 +125,9 @@ class OsuFolderInfo:
         )
 
 
-def inspect_osu_folder(folder: str, load_db: bool = True) -> OsuFolderInfo:
-    """检查 osu! 目录是否可用，并读出基本信息。只读，不改任何文件。"""
+def inspect_osu_folder(folder: str, load_db: bool = True, cache_path: Optional[str] = None,
+                       defer_cache_write: bool = False) -> OsuFolderInfo:
+    """只读 osu! 目录；提供工具缓存路径时复用解析结果。进程状态由界面另查。"""
     info = OsuFolderInfo(folder=folder)
     if not folder or not os.path.isdir(folder):
         info.error = "目录不存在：%s" % folder
@@ -135,20 +139,26 @@ def inspect_osu_folder(folder: str, load_db: bool = True) -> OsuFolderInfo:
         return info
 
     info.build = safety.read_osu_build(folder)
-    info.process_state = safety.check_osu_running()
 
     replay_dir = safety.replay_dir_path(folder)
     if os.path.isdir(replay_dir):
         try:
-            info.replay_count = sum(
-                1 for name in os.listdir(replay_dir) if name.lower().endswith(".osr")
-            )
+            for name in os.listdir(replay_dir):
+                name = name.lower()
+                if name.endswith(".osr"):
+                    info.replay_names.add(name)
+                    info.replay_count += 1
         except OSError:
             info.replay_count = 0
 
     if load_db:
         try:
-            info.db = read_scores_db(db_path)
+            if not cache_path:
+                info.db = read_scores_db(db_path)
+            elif defer_cache_write:
+                info.db, info.pending_cache_key = read_db_for_display(db_path, cache_path)
+            else:
+                info.db = read_cached_db(db_path, cache_path)
         except Exception as exc:  # noqa: BLE001  解析失败要把完整文本交给界面
             info.error = "scores.db 解析失败：\n%s\nosu! 构建：%s" % (
                 exc, info.build or "未知",
@@ -198,6 +208,8 @@ def export_scores(
     beatmaps: v3 新增。传入谱面索引后，包里会附带 beatmaps.json，
               记录每个谱面的曲名与 beatmapset 编号，方便对端下载缺失谱面。
     """
+    from pack import export_pack
+
     info = inspect_osu_folder(folder, load_db=False)
     return export_pack(
         db=db,
@@ -353,6 +365,8 @@ def lookup_missing_beatmaps(
     todo = [item.md5 for item in items if not item.has_name]
     if not todo:
         return {}
+
+    import beatmap_lookup as lookup
 
     results = lookup.lookup_many(
         todo, cache=cache, progress=progress, should_cancel=should_cancel

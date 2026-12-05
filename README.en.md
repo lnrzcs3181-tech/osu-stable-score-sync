@@ -5,9 +5,9 @@
 Export your local scores into a portable score pack, move it to another PC
 (USB stick, network share — anything), and **merge** it into that machine's
 `scores.db` — safely, idempotently, with verified backups. Pure Python
-standard library, zero third-party dependencies, no `pip install`.
+standard library, zero third-party dependencies, no `pip install`. On the first run, choose your osu! folder. Later launches load it automatically.
 
-[中文说明](README.md) · [设计文档（中文）](docs/DESIGN.zh.md) · [v4 修复说明（中文）](docs/release-notes-v4.zh.md)
+[中文说明](README.md) · [设计文档（中文）](docs/DESIGN.zh.md) · [v5 changes and laptop/desktop benchmarks (Chinese)](docs/release-notes-v5.zh.md) · [v4 fixes (Chinese)](docs/release-notes-v4.zh.md) · [history](legacy/README.md)
 
 > **Not affiliated with ppy / osu!** — "osu!" is a trademark of ppy Pty Ltd,
 > used here only to describe compatibility. This is a community tool that
@@ -26,7 +26,7 @@ machine already had. This tool merges instead:
 | Score only in the pack | added |
 | Same score key but different data | you choose: keep target / overwrite from pack / skip |
 | Replay missing on the target | file copied; existing files are never overwritten (no-clobber `_sync1` naming) |
-| Beatmap not installed on the target | listed as *Artist - Title [Difficulty]* + official download link, not a raw md5 |
+| Beatmap not installed on the target | Shows the available title, difficulty and mode. A beatmapset ID links to its official page. An artist or title alone links to the official search page. A map with no name is listed by md5. |
 
 ## Features
 
@@ -59,7 +59,7 @@ machine already had. This tool merges instead:
 
 ```bat
 python osu_score_sync.py                    :: launch the GUI
-python selftest.py                          :: 117 assertions, temp dirs only
+python selftest.py                          :: 189 assertions, temp dirs only
 python selftest.py --real "D:\Games\osu!"   :: + read-only check of a real install
 python diag.py "D:\Games\osu!"              :: read-only diagnostics
 ```
@@ -67,12 +67,22 @@ python diag.py "D:\Games\osu!"              :: read-only diagnostics
 Typical flow:
 
 1. **Export** tab → pick your osu! folder → select scores (or "all") →
-   generate a pack `.zip` (~150 KB scores-only, ~10 MB with replays).
+   generate a pack `.zip` (~10 MB with replays, the default; ~150 KB scores-only).
 2. Move the zip to the other PC — USB, cloud drive, whatever you like.
 3. **Import** tab → pick the pack → **Preview** shows the full merge plan
    (nothing is written yet) → **Execute**.
 4. **Missing beatmaps** tab → download what you care about, highest impact
    first. **Backups** tab → browse / restore / delete `scores.db` backups.
+
+## Folders, search and selection across pages
+
+Choose the osu!stable folder containing `scores.db` using Browse, or enter its path and click Read. After a successful read, the app saves the path in `cache/settings.json` next to the tool and loads it on the next launch. If the folder moved, choose it again when prompted in the status bar. Manual loading works with a read-only cache directory.
+
+The export tab shows up to 300 scores per page, newest first. Combine All / Last 30 days / Last 7 days with a case-insensitive search for part of a player or beatmap name. Filtering starts after a 250 ms typing pause. You can select scores or turn pages while the background scanner fills in map names and missing-map indicators.
+
+Select all and Deselect all affect **all pages** matching the current filters. Clear all selections removes every checkmark. Changing pages, dates or search terms preserves selection. When you click Generate score pack, the app checks the current folder's database again, removes selected scores that have disappeared, and reports any removals in the status bar. If any scores remain selected, the confirmation shows the actual number to export.
+
+The parsed scores live in `cache/scores_db.pkl` and the map index in `cache/beatmap_md5.json`. The app can regenerate damaged caches. Delete `settings.json` to forget the saved folder. Cache files and logs are for local use.
 
 ## Offline by default
 
@@ -105,18 +115,19 @@ Exports default to **v1-compatible encoding**, so the frozen tools in
 ## Requirements
 
 - Windows (osu!stable is Windows software; process detection uses `tasklist`)
-- Python 3.9+ **with tkinter** (python.org installers include it); tested on
-  3.12 and 3.14
+- Python 3.9+ **with tkinter** (python.org installers include it)
 - osu! **stable** — the legacy client. osu!lazer uses a completely different
   engine and database and is not supported.
 
+The laptop (AMD Ryzen 7 4800H with Radeon Graphics) and desktop (12th Gen Intel(R) Core(TM) i5-12400F) both ran Windows, Python 3.14.2 and Tk 8.6. See the [v5 benchmark report (Chinese)](docs/release-notes-v5.zh.md) for startup times, beatmap scans and UI responsiveness on each machine.
+
 ## Self-test
 
-`python selftest.py` runs 117 assertions entirely inside temp directories:
+`python selftest.py` runs 189 assertions entirely inside temp directories:
 parser round-trips, mixed string encodings, Target Practice extras, error
 message quality, replay naming rules, merge / conflict / idempotency,
 pack export → import end-to-end, execute-import under all three conflict
-policies, backup / restore. Add `--real <osu folder>`
+policies, backup / restore, settings and cache fallback, paging and selection, a hidden-window smoke test, and parsing and rendering one page of a 50,000-score fixture. Add `--real <osu folder>`
 for an extra read-only round-trip check of your actual `scores.db`.
 
 ## Project layout
@@ -130,9 +141,11 @@ for an extra read-only round-trip check of your actual `scores.db`.
 | `beatmaps.py` | Songs scanner: `.osu` md5 → title / difficulty / mode, with disk cache |
 | `beatmap_lookup.py` | optional online md5 → title lookup (off by default) |
 | `core.py` | orchestration — the only place that decides what gets written |
+| `cache.py` | last-used folder settings and parsed-score cache |
+| `export_view.py` | export ordering, filtering, paging and score identity selection |
 | `safety.py` | process check / verified backup / atomic write / restore |
 | `diag.py` | read-only diagnostics for `scores.db` |
-| `selftest.py` | 117 assertions, temp dirs only |
+| `selftest.py` | 189 assertions, temp dirs only |
 | `legacy/v1`, `legacy/v2` | frozen pre-release versions (see [legacy/README.md](legacy/README.md)) |
 | `docs/` | design notes & release notes (Chinese) |
 

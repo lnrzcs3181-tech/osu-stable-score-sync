@@ -20,7 +20,7 @@ v2 相对 v1 的界面变化：
 
 from __future__ import annotations
 
-import datetime as _dt
+import atexit
 import os
 import queue
 import sys
@@ -30,21 +30,16 @@ import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
 
-import core as core
-import beatmap_lookup as lookup
-import merge as merge
-import pack as pack
-import safety as safety
-from merge import FilterOptions
-from osu_db import ticks_to_datetime
+from export_view import ExportView
+from typing import TYPE_CHECKING, Optional
 
-APP_TITLE = "osu!stable 本地成绩同步工具 v1.0.0"
-VERSION_TEXT = "v1.0.0"
-CONFLICT_LABELS = {
-    merge.CONFLICT_KEEP_TARGET: "保留目标机已有成绩（推荐）",
-    merge.CONFLICT_USE_SOURCE: "用成绩包里的覆盖目标",
-    merge.CONFLICT_SKIP: "冲突只报告，不写入",
-}
+if TYPE_CHECKING:
+    import core as core
+    import merge as merge
+
+APP_TITLE = "osu!stable 本地成绩同步工具 v5"
+VERSION_TEXT = "v5"
+CONFLICT_LABELS = ("保留目标机已有成绩（推荐）", "用成绩包里的覆盖目标", "冲突只报告，不写入")
 
 
 # --------------------------------------------------------------------------- #
@@ -105,7 +100,7 @@ class CopyableDialog(tk.Toplevel):
         self.focus_force()
 
     # 只读 Text 里仍然允许 Ctrl+A / Ctrl+C
-    def _on_key(self, event) -> str | None:
+    def _on_key(self, event) -> Optional[str]:
         if event.state & 0x4:  # Control
             key = event.keysym.lower()
             if key == "a":
@@ -134,12 +129,13 @@ class CopyableDialog(tk.Toplevel):
         )
         if not chosen:
             return
-        try:
+        contents = self.text.get("1.0", "end-1c")
+        def work():
             with open(chosen, "w", encoding="utf-8") as handle:
-                handle.write(self.text.get("1.0", "end-1c"))
-            messagebox.showinfo(APP_TITLE, "已保存：%s" % chosen)
-        except OSError as exc:
-            messagebox.showerror(APP_TITLE, "保存失败：%s" % exc)
+                handle.write(contents)
+        runner = self.master.winfo_toplevel().task_runner
+        runner.background(work, lambda _: messagebox.showinfo(APP_TITLE, "已保存：%s" % chosen),
+                          lambda exc, _: messagebox.showerror(APP_TITLE, "保存失败：%s" % exc))
 
 
 def show_text(parent: tk.Misc, title: str, text: str, icon: str = "error") -> None:
@@ -163,18 +159,42 @@ def show_warning(parent: tk.Misc, title: str, text: str) -> None:
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
-def write_error_log(text: str) -> None:
-    """把重要错误文本追加到今天的日志文件里，失败时静默（不能因为日志卡住主流程）。"""
+_log_queue = queue.Queue()
+atexit.register(_log_queue.join)
+_log_thread = None
+_log_lock = threading.Lock()
+
+
+def _queue_log(directory, line):
+    global _log_thread
+    with _log_lock:
+        if _log_thread is None:
+            def write_logs():
+                while True:
+                    item = _log_queue.get()
+                    try:
+                        _append_log(*item)
+                    finally:
+                        _log_queue.task_done()
+            _log_thread = threading.Thread(target=write_logs, name="osu-log", daemon=True)
+            _log_thread.start()
+    _log_queue.put((directory, line))
+
+
+def _append_log(directory, line):
+    path = os.path.join(directory, "sync-log-%s.log" % time.strftime("%Y%m%d"))
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        path = os.path.join(
-            LOG_DIR, "sync-log-%s.log" % time.strftime("%Y%m%d")
-        )
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        os.makedirs(directory, exist_ok=True)
         with open(path, "a", encoding="utf-8") as handle:
-            handle.write("[%s] %s\n%s\n\n" % (stamp, "-" * 60, text))
+            handle.write(line)
     except OSError:
         pass
+
+
+def write_error_log(text: str) -> None:
+    """递交给单独的日志线程，慢磁盘不会阻塞界面。"""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    _queue_log(LOG_DIR, "[%s] %s\n%s\n\n" % (stamp, "-" * 60, text))
 
 
 # --------------------------------------------------------------------------- #
@@ -186,20 +206,25 @@ class TaskRunner:
     def __init__(self, root: tk.Misc) -> None:
         self.root = root
         self.queue: "queue.Queue[tuple]" = queue.Queue()
-        self.thread: threading.Thread | None = None
+        self.thread: Optional[threading.Thread] = None
+        self.active = False
+        self._last_report = 0.0
+        self.pump_id = None
         self.cancelled = threading.Event()
         self._pump()
 
     # ---- 对外 ---- #
     @property
     def busy(self) -> bool:
-        return self.thread is not None and self.thread.is_alive()
+        return self.active
 
     def start(self, func, on_done=None, on_error=None, on_progress=None,
               on_cancel=None) -> bool:
         if self.busy:
             show_warning(self.root, APP_TITLE, "还有任务在跑，请等它结束。")
             return False
+        self.active = True
+        self._last_report = 0.0
         self.cancelled.clear()
         self.thread = threading.Thread(
             target=self._run,
@@ -209,12 +234,29 @@ class TaskRunner:
         self.thread.start()
         return True
 
+    def background(self, work, done, failed=None):
+        """独立的只读/显示任务，可与前台导出或导入同时运行。"""
+        def run():
+            try:
+                result = work()
+            except Exception as exc:
+                if failed:
+                    self.queue.put(("callback", failed, (exc, traceback.format_exc())))
+                else:
+                    write_error_log(traceback.format_exc())
+            else:
+                self.queue.put(("callback", done, (result,)))
+        threading.Thread(target=run, daemon=True).start()
+
     def cancel(self) -> None:
         self.cancelled.set()
 
     # ---- 内部 ---- #
     def _report(self, done, total, note) -> None:
-        self.queue.put(("progress", done, total, note))
+        now = time.monotonic()
+        if now - self._last_report >= 0.075 or done == total:
+            self._last_report = now
+            self.queue.put(("progress", done, total, note))
 
     def _run(self, func, on_done, on_error, on_progress, on_cancel) -> None:
         try:
@@ -227,23 +269,30 @@ class TaskRunner:
 
     def _pump(self) -> None:
         try:
-            while True:
+            deadline = time.monotonic() + 0.012
+            while time.monotonic() < deadline:
                 message = self.queue.get_nowait()
                 kind = message[0]
-                if kind == "progress":
+                if kind == "callback":
+                    _kind, callback, args = message
+                    callback(*args)
+                elif kind == "progress":
                     _done, total, note = message[1], message[2], message[3]
                     self._progress_hook(_done, total, note)
                 elif kind == "done":
+                    self.active = False
                     _k, result, callback = message
                     self._progress_hook(-1, -1, "")
                     if callback is not None:
                         callback(result)
                 elif kind == "cancelled":
+                    self.active = False
                     _k, callback = message
                     self._progress_hook(-1, -1, "")
                     if callback is not None:
                         callback()
                 elif kind == "error":
+                    self.active = False
                     _k, exc, detail, callback = message
                     self._progress_hook(-1, -1, "")
                     if callback is not None:
@@ -255,7 +304,7 @@ class TaskRunner:
         except Exception:  # noqa: BLE001  单个回调出错不能让轮询停摆
             write_error_log(traceback.format_exc())
         finally:
-            self.root.after(80, self._pump)
+            self.pump_id = self.root.after(15 if self.queue.empty() else 1, self._pump)
 
     # 由主窗口挂接
     def _progress_hook(self, done, total, note) -> None:
@@ -268,35 +317,51 @@ class TaskRunner:
 # 主窗口
 # --------------------------------------------------------------------------- #
 class SyncApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, cache_dir=None) -> None:
         self.root = root
         self.root.title(APP_TITLE)
         self.root.geometry("1080x720")
         self.root.minsize(940, 620)
 
         self.runner = TaskRunner(root)
+        root.task_runner = self.runner
         root.on_task_progress = self._on_progress
 
         # 状态
         self.folder = tk.StringVar(value="")
-        self.folder_info: core.OsuFolderInfo | None = None
+        self.folder_info: Optional[core.OsuFolderInfo] = None
         self.db = None
         self.beatmaps = None
-        self.all_scores: list = []
-        self.visible_scores: list = []
+        self.cache_dir = cache_dir if cache_dir is not None else os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cache")
+        self.view = ExportView()
+        self._page_rows = {}
+        self._search_after = None
+        self._log_after = None
+        self._folder_after = None
+        self._filter_generation = 0
+        self._folder_generation = 0
+        self._backup_generation = 0
+        self._scan_cancel = None
+        self._missing_generation = 0
+        self._plan_generation = 0
+        self._filter_pending = False
+        self._missing_plan = None
+        self.missing_items = []
+        self._ui_ready = threading.Event()
 
         self.pack_path = tk.StringVar(value="")
-        self.loaded_pack: pack.LoadedPack | None = None
-        self.current_plan: merge.MergePlan | None = None
+        self.loaded_pack = None
+        self.current_plan: Optional[merge.MergePlan] = None
 
-        self.include_replays = tk.BooleanVar(value=False)   # 用户要求：默认仅成绩
+        self.include_replays = tk.BooleanVar(value=True)    # v5：默认包含回放
         self.v1_compat = tk.BooleanVar(value=True)          # 导出包兼容旧版 v1 工具
-        self.conflict_policy = tk.StringVar(value=merge.CONFLICT_KEEP_TARGET)
         self.filter_players = tk.BooleanVar(value=False)    # 用户要求：默认不过滤
 
+        self._restore_folder()
         self._build_ui()
         self.log("启动 %s（Python %s）" % (VERSION_TEXT, sys.version.split()[0]))
-        self._auto_detect()
+        self.root.after_idle(self._ui_ready.set)
 
     # ------------------------------------------------------------------ #
     # 界面搭建
@@ -314,7 +379,6 @@ class SyncApp:
         row.pack(fill="x")
         ttk.Entry(row, textvariable=self.folder).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="浏览…", width=9, command=self._pick_folder).pack(side="left", padx=(6, 0))
-        ttk.Button(row, text="自动探测", width=10, command=self._auto_detect).pack(side="left", padx=(6, 0))
         ttk.Button(row, text="读取", width=7, command=self._load_folder).pack(side="left", padx=(6, 0))
 
         info = ttk.Frame(frame)
@@ -346,9 +410,21 @@ class SyncApp:
         self.notebook.add(self.tab_missing, text="  缺失谱面  ")
         self.notebook.add(self.tab_backup, text="  备份与回滚  ")
         self._build_export_tab()
-        self._build_import_tab()
-        self._build_missing_tab()
-        self._build_backup_tab()
+        self._tab_builders = {str(self.tab_import): self._build_import_tab,
+                              str(self.tab_missing): self._build_missing_tab,
+                              str(self.tab_backup): self._build_backup_tab}
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _ensure_tab(self, tab):
+        build = self._tab_builders.pop(str(tab), None)
+        if build:
+            build()
+        return build is not None
+
+    def _on_tab_changed(self, _event=None):
+        tab = self.notebook.select()
+        if self._ensure_tab(tab) and tab == str(self.tab_backup):
+            self._refresh_backups()
 
     # ---------------- 导出 Tab ---------------- #
     def _build_export_tab(self) -> None:
@@ -366,6 +442,12 @@ class SyncApp:
         ttk.Radiobutton(row1, text="最近 7 天", variable=self.scope_var, value="days7",
                         command=self._refresh_export_table).pack(side="left", padx=(8, 0))
 
+        ttk.Label(row1, text="搜索谱面名 / 玩家名").pack(side="left", padx=(18, 4))
+        self.search_var = tk.StringVar()
+        self.search_entry = ttk.Entry(row1, textvariable=self.search_var, width=26)
+        self.search_entry.pack(side="left", fill="x", expand=True)
+        self.search_var.trace_add("write", self._schedule_search)
+
         row2 = ttk.Frame(options)
         row2.pack(fill="x", pady=(8, 0))
         ttk.Checkbutton(row2, text="包含回放文件（体积约 10 MB；不勾选则只有排行榜成绩，约 150 KB）",
@@ -381,13 +463,28 @@ class SyncApp:
 
         row3 = ttk.Frame(options)
         row3.pack(fill="x", pady=(8, 0))
-        ttk.Button(row3, text="全选", width=8,
-                   command=lambda: self._select_all_export(True)).pack(side="left")
-        ttk.Button(row3, text="全不选", width=9,
-                   command=lambda: self._select_all_export(False)).pack(side="left", padx=(6, 0))
-        self.export_count_label = ttk.Label(row3, text="已选 0 条")
+        self.select_filtered_button = ttk.Button(row3, text="全选", width=8,
+                                                  command=lambda: self._select_all_export(True))
+        self.select_filtered_button.pack(side="left")
+        self.deselect_filtered_button = ttk.Button(row3, text="全不选", width=9,
+                                                    command=lambda: self._select_all_export(False))
+        self.deselect_filtered_button.pack(side="left", padx=(6, 0))
+        ttk.Button(row3, text="清空全部选择",
+                   command=self._clear_export_selection).pack(side="left", padx=(6, 0))
+        self.export_count_label = ttk.Label(row3, text="已选 0 条（当前筛选 0 条 / 共 0 条）")
         self.export_count_label.pack(side="left", padx=(12, 0))
         ttk.Button(row3, text="生成成绩包…", command=self._do_export).pack(side="right")
+
+        pages = ttk.Frame(self.tab_export)
+        pages.pack(side="bottom", fill="x", pady=(6, 0))
+        self.prev_button = ttk.Button(pages, text="上一页", state="disabled",
+                                      command=lambda: self._change_page(-1))
+        self.prev_button.pack(side="left")
+        self.page_label = ttk.Label(pages, text="第 1 / 1 页　共 0 条")
+        self.page_label.pack(side="left", padx=10)
+        self.next_button = ttk.Button(pages, text="下一页", state="disabled",
+                                      command=lambda: self._change_page(1))
+        self.next_button.pack(side="left")
 
         columns = ("selected", "beatmap", "score", "acc", "mods", "time", "replay")
         self.export_tree = ttk.Treeview(self.tab_export, columns=columns, show="headings",
@@ -414,8 +511,6 @@ class SyncApp:
         self.export_tree.bind("<Button-1>", self._on_export_click)
         self.export_tree.tag_configure("missing", foreground="#b8860b")
 
-        self.export_selected: set = set()
-        self._iid_identity: dict = {}
 
     # ---------------- 导入 Tab ---------------- #
     def _build_import_tab(self) -> None:
@@ -424,7 +519,10 @@ class SyncApp:
 
         row = ttk.Frame(source)
         row.pack(fill="x")
-        ttk.Entry(row, textvariable=self.pack_path).pack(side="left", fill="x", expand=True)
+        path_entry = ttk.Entry(row, textvariable=self.pack_path)
+        path_entry.pack(side="left", fill="x", expand=True)
+        path_entry.bind("<Return>", lambda _event: self._load_pack())
+        self.pack_path.trace_add("write", self._on_pack_path_changed)
         ttk.Button(row, text="选择文件…", width=11,
                    command=self._pick_pack).pack(side="left", padx=(6, 0))
         ttk.Button(row, text="选择文件夹…", width=12,
@@ -440,7 +538,7 @@ class SyncApp:
         row2.pack(fill="x")
         ttk.Label(row2, text="冲突处理：").pack(side="left")
         combo = ttk.Combobox(row2, state="readonly", width=30,
-                             values=list(CONFLICT_LABELS.values()))
+                             values=CONFLICT_LABELS)
         combo.current(0)
         combo.pack(side="left")
         combo.bind("<<ComboboxSelected>>", self._on_conflict_change)
@@ -531,9 +629,6 @@ class SyncApp:
         self.missing_tree.tag_configure("unknown", foreground="#a00")
         self.missing_tree.tag_configure("noset", foreground="#b8860b")
 
-        self.missing_items: list = []      # List[core.MissingBeatmap]
-        self._missing_plan = None          # 最近一次预演的计划，用于联网后重算
-
     # ---------------- 备份 Tab ---------------- #
     def _build_backup_tab(self) -> None:
         bar = ttk.Frame(self.tab_backup)
@@ -594,15 +689,12 @@ class SyncApp:
     def log(self, message: str) -> None:
         stamp = time.strftime("%H:%M:%S")
         self.log_text.insert("end", "[%s] %s\n" % (stamp, message))
-        self.log_text.see("end")
-        # 同步写文件（重要错误另外由 show_text/write_error_log 写入）
-        try:
-            os.makedirs(LOG_DIR, exist_ok=True)
-            path = os.path.join(LOG_DIR, "sync-log-%s.log" % time.strftime("%Y%m%d"))
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write("[%s] %s\n" % (stamp, message))
-        except OSError:
-            pass
+        if self._log_after is None:
+            def scroll():
+                self._log_after = None
+                self.log_text.see("end")
+            self._log_after = self.root.after(1, scroll)
+        _queue_log(LOG_DIR, "[%s] %s\n" % (stamp, message))
 
     def _copy_log(self) -> None:
         self.root.clipboard_clear()
@@ -611,10 +703,12 @@ class SyncApp:
 
     def _open_log_file(self) -> None:
         path = os.path.join(LOG_DIR, "sync-log-%s.log" % time.strftime("%Y%m%d"))
-        if not os.path.isfile(path):
-            messagebox.showinfo(APP_TITLE, "今天的日志文件还没有内容。")
-            return
-        self._open_in_explorer(path)
+        def done(found):
+            if found:
+                self._open_in_explorer(path)
+            else:
+                messagebox.showinfo(APP_TITLE, "今天的日志文件还没有内容。")
+        self.runner.background(lambda: os.path.isfile(path), done)
 
     def set_status(self, text: str, color: str = "#333") -> None:
         self.status.configure(text=text, foreground=color)
@@ -632,7 +726,10 @@ class SyncApp:
         self.set_status("%d / %d  %s" % (done, total, note))
 
     def _cancel_task(self) -> None:
-        self.runner.cancel()
+        if self.runner.busy:
+            self.runner.cancel()
+        elif self._scan_cancel is not None:
+            self._scan_cancel.set()
         self.set_status("正在取消…", "#a00")
 
     def _set_busy(self, busy: bool, text: str = "") -> None:
@@ -641,6 +738,9 @@ class SyncApp:
         self.cancel_button.configure(state="normal" if busy else "disabled")
 
     def _require_folder(self) -> bool:
+        if self.folder_info and self.folder_info.ok and self.folder_info.folder != self.folder.get().strip():
+            show_warning(self.root, APP_TITLE, "目录已更改，请先点「读取」。")
+            return False
         if self.folder_info is None or not self.folder_info.ok or self.db is None:
             message = self._folder_error_text() or "请先选择一个有效的 osu! 文件夹并点「读取」。"
             if self.folder_info is not None and not self.folder_info.ok:
@@ -664,62 +764,171 @@ class SyncApp:
             self.folder.set(os.path.normpath(chosen))
             self._load_folder()
 
-    def _auto_detect(self) -> None:
-        candidates = safety.find_osu_folder([self.folder.get()] if self.folder.get() else None)
-        if not candidates:
-            self.folder_badge.configure(text="没找到 osu! 目录，请手动选择", foreground="#a00")
-            return
-        best = candidates[0]
-        self.folder.set(best.folder)
-        if len(candidates) > 1:
-            self.log("探测到 %d 个候选目录，已选最可信的：%s" % (len(candidates), best.folder))
-        self._load_folder()
+    def _restore_folder(self) -> None:
+        settings = self._cache_file("settings.json")
+        parsed = self._cache_file("scores_db.pkl")
+        generation = self._folder_generation
+
+        def show_loading(folder):
+            if generation == self._folder_generation and not self.folder.get().strip():
+                self.folder.set(folder)
+                self.folder_badge.configure(text="读取中…", foreground="#666")
+                self.set_status("正在读取 scores.db …", "#005")
+
+        def work():
+            import core as core
+            import safety as safety
+            folder = core.load_osu_path(settings)
+            if not folder:
+                return folder, None, None
+            try:
+                size = os.path.getsize(safety.scores_db_path(folder))
+            except OSError:
+                return folder, None, None
+            self.runner.queue.put(("callback", show_loading, (folder,)))
+            # 小库与 Tk 布局同时读取，大库的纯 Python 解析让首次布局先运行。
+            if size > 2 * 1024 * 1024:
+                self._ui_ready.wait()
+            if generation != self._folder_generation:
+                return folder, None, None
+            info = core.inspect_osu_folder(folder, cache_path=parsed, defer_cache_write=True)
+            view = ExportView(info.db.all_scores() if info.ok else ())
+            return folder, info, view
+
+        def done(result):
+            folder, info, view = result
+            if generation != self._folder_generation or self.folder.get().strip() not in ("", folder):
+                return
+            if info is not None and info.ok:
+                self.folder.set(folder)
+                self._on_folder_loaded(info, view)
+            elif folder:
+                self.folder.set("")
+                self.folder_badge.configure(text="尚未选择 osu! 文件夹", foreground="#666")
+                self.set_status("上次使用的目录已失效，请重新选择", "#a60")
+
+        self.runner.background(work, done)
 
     def _load_folder(self) -> None:
         folder = self.folder.get().strip()
         if not folder:
             return
-        self._invalidate_plan()      # 目标机换了，旧计划不能再用
+        if self.runner.busy:
+            show_warning(self.root, APP_TITLE, "请等当前任务结束后再读取目录。")
+            return
+
+        folder = os.path.abspath(folder)
+        self.folder.set(folder)
+        self._folder_generation += 1
+        if self._folder_after is not None:
+            self.root.after_cancel(self._folder_after)
+            self._folder_after = None
+        self._filter_generation += 1
+        if self._scan_cancel is not None:
+            self._scan_cancel.set()
+            self._scan_cancel = None
+        if self.folder_info is None or self.folder_info.folder != folder:
+            self.beatmaps = None
+        self._invalidate_plan()
+        self.folder_info = None
+        self.db = None
+        self.process_label.configure(text="")
         self.set_status("正在读取 scores.db …", "#005")
         self.folder_badge.configure(text="读取中…", foreground="#666")
+        cache_path = self._cache_file("scores_db.pkl")
+        settings = self._cache_file("settings.json")
 
         def work(runner):
-            return core.inspect_osu_folder(folder)
+            import core as core
+            info = core.inspect_osu_folder(folder, cache_path=cache_path, defer_cache_write=True)
+            if runner.cancelled.is_set():
+                raise InterruptedError
+            if info.ok:
+                core.save_osu_path(settings, folder)
+            view = ExportView(info.db.all_scores() if info.ok else ())
+            return info, view
 
-        self.runner.start(work, on_done=self._on_folder_loaded,
-                          on_error=self._on_folder_error)
+        def done(result):
+            info, view = result
+            if folder != self.folder.get().strip():
+                self.folder_badge.configure(text="目录已更改，请点「读取」", foreground="#666")
+                return
+            self._on_folder_loaded(info, view)
 
-    def _on_folder_loaded(self, info: core.OsuFolderInfo) -> None:
+        self.runner.start(work, on_done=done, on_error=self._on_folder_error,
+                          on_cancel=lambda: self.set_status("已取消读取", "#a60"))
+
+    def _on_folder_loaded(self, info, view) -> None:
         self.folder_info = info
+        view.selected = self.view.selected
+        self.view = view
+        self.db = info.db
         if not info.ok:
-            # 徽章只显示第一行；完整错误点「错误详情」看，可复制
-            self.folder_badge.configure(
-                text="✘ " + (info.error_head or "读取失败"),
-                foreground="#a00",
-            )
-            self.process_label.configure(text="")
-            self.diag_button.pack()          # 出错时亮出「运行诊断」
+            self._render_export_page()
+            self.folder_badge.configure(text="✘ " + (info.error_head or "读取失败"),
+                                        foreground="#a00")
+            self.diag_button.pack()
             self.set_status("读取失败（点「错误详情」查看完整信息，可复制）", "#a00")
             self.log("读取失败：\n" + info.error)
             write_error_log("读取 osu! 文件夹失败\n目录：%s\n%s" % (info.folder, info.error))
             return
 
         self.diag_button.pack_forget()
-        self.db = info.db
-        self.all_scores = list(info.db.all_scores())
-        self.folder_badge.configure(text="✔ " + info.badge_text, foreground="#060")
-        self.process_label.configure(
-            text=info.process_text,
-            foreground="#a00" if info.process_state == "running" else "#666",
-        )
+        badge = info.badge_text
+        self.folder_badge.configure(text="✔ " + badge, foreground="#060")
+        self.process_label.configure(text="正在检查游戏进程…", foreground="#666")
         self.set_status("已读取 scores.db", "#060")
-        self.log("已加载：%s" % info.badge_text)
-
+        self.log("已加载：%s" % badge)
         self._refresh_export_table()
-        self._refresh_backups()
 
-        # 后台补谱面名（有缓存时几乎瞬间完成）
-        self._load_beatmaps_async()
+        generation = self._folder_generation
+        def process_checked(state):
+            if self.folder_info and self._folder_generation == generation:
+                self.folder_info.process_state = state
+                self.process_label.configure(text=self.folder_info.process_text,
+                                             foreground="#a00" if state == "running" else "#666")
+        def check_process():
+            from safety import check_osu_running
+            return check_osu_running()
+        def start_cache():
+            if info.pending_cache_key is not None:
+                from core import save_parsed_cache
+
+                # 非守护线程允许首屏先交互，并在用户随即关闭窗口时写完整缓存。
+                threading.Thread(
+                    target=save_parsed_cache,
+                    args=(self._cache_file("scores_db.pkl"), info.pending_cache_key, info.db),
+                    name="osu-score-cache", daemon=False,
+                ).start()
+                info.pending_cache_key = None
+
+        def start_process():
+            self.runner.background(check_process, process_checked)
+
+        jobs = [start_process]
+        if hasattr(self, "backup_tree"):
+            jobs.append(self._refresh_backups)
+        jobs.extend((self._load_beatmaps_async, start_cache))
+
+        def run_next():
+            self._folder_after = None
+            if generation != self._folder_generation:
+                return
+            # 普通窗口须先映射，隐藏的自测窗按同样的空闲绘制顺序推进。
+            if not self.root.winfo_ismapped() and self.root.state() == "normal":
+                self._folder_after = self.root.after(10, run_next)
+                return
+            jobs.pop(0)()
+            if jobs:
+                self._folder_after = self.root.after(1, run_next)
+
+        def after_paint():
+            self._folder_after = None
+            if generation == self._folder_generation:
+                # 绘制也在 idle 队列中；让这轮 idle 完整返回后再启动后台工作。
+                self._folder_after = self.root.after(1, run_next)
+
+        self._folder_after = self.root.after_idle(after_paint)
 
     def _show_folder_error_detail(self) -> None:
         text = self._folder_error_text()
@@ -730,13 +939,13 @@ class SyncApp:
 
     def _run_diag(self) -> None:
         """对当前目录跑只读诊断，结果弹在可复制对话框里。"""
-        import diag
         folder = self.folder.get().strip()
-        if not folder or not os.path.isdir(folder):
+        if not folder:
             messagebox.showinfo(APP_TITLE, "请先选择 osu! 目录。")
             return
 
         def work(runner):
+            import diag as diag
             return diag.analyze(folder)
 
         def done(report: str) -> None:
@@ -756,215 +965,322 @@ class SyncApp:
         self.log("读取异常：%s" % exc)
         show_error(self.root, "读取 osu! 文件夹异常", "读取 osu! 文件夹失败：\n%s\n\n%s" % (exc, detail))
 
-    def _cache_path(self) -> str:
-        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
-        return os.path.join(base, "beatmap_md5.json")
-
     def _load_beatmaps_async(self) -> None:
-        folder = self.folder.get().strip()
-        cache_path = self._cache_path()
+        folder = self.folder_info.folder
+        cache_path = self._cache_file("beatmap_md5.json")
+        cancel = threading.Event()
+        self._scan_cancel = cancel
 
-        def work(runner):
+        def work():
+            import core as core
+            last_update = 0.0
+
             def progress(done, total, note):
-                runner._report(done, total, "扫描谱面 " + note)
+                nonlocal last_update
+                now = time.monotonic()
+                if now - last_update >= 0.1:
+                    last_update = now
+                    self.runner.queue.put(("callback", update, (done, total, note)))
 
-            return core.build_beatmap_index(
-                folder, cache_path, progress=progress,
-                should_cancel=lambda: runner.cancelled.is_set(),
-            )
+            return core.build_beatmap_index(folder, cache_path, progress=progress,
+                                            should_cancel=cancel.is_set)
 
-        self.set_status("正在扫描谱面（首次较慢，之后走缓存）…", "#005")
-        self.runner.start(work, on_done=self._on_beatmaps_loaded,
-                          on_cancel=self._on_beatmaps_cancelled)
+        def update(done, total, note):
+            if self._scan_cancel is cancel and not self.runner.busy:
+                self._on_progress(done, total, "扫描谱面 " + note)
+
+        def done(index):
+            if self._scan_cancel is cancel:
+                self._scan_cancel = None
+                if cancel.is_set():
+                    self._on_beatmaps_cancelled()
+                else:
+                    self._on_beatmaps_loaded(index)
+
+        def failed(exc, detail):
+            if self._scan_cancel is not cancel:
+                return
+            self._scan_cancel = None
+            if isinstance(exc, InterruptedError):
+                self._on_beatmaps_cancelled()
+            else:
+                if not self.runner.busy:
+                    self._on_progress(-1, -1, "")
+                    self.set_status("扫描谱面失败；成绩仍可导出", "#a60")
+                self.log("扫描谱面失败：%s" % exc)
+
+        self._set_busy(True, "正在扫描谱面，成绩已可操作…")
+        self.runner.background(work, done, failed)
 
     def _on_beatmaps_loaded(self, index) -> None:
         self.beatmaps = index
-        self.set_status("谱面索引就绪（%d 个）" % len(index), "#060")
+        updates = []
+        for iid, score in self._page_rows.items():
+            name, tags = self._beatmap_cells(score)
+            updates.append((iid, name, tags))
+        self._update_tree_rows(updates, """
+            lassign $row iid name tags
+            $tree set $iid beatmap $name
+            $tree item $iid -tags $tags
+        """)
+        if self.search_var.get().strip() and self._search_after is None:
+            self._refresh_export_table(keep_page=True)
+        if not self.runner.busy:
+            self._on_progress(-1, -1, "")
+            self.set_status("谱面索引就绪（%d 个）" % len(index), "#060")
         self.log("谱面索引：%d 个谱面（缓存命中 %d，新算 %d）"
                  % (len(index), index.cache_hits, index.cache_misses))
-        self._refresh_export_table()
 
     def _on_beatmaps_cancelled(self) -> None:
-        # 扫描被取消：沿用上一次的索引，绝不把半截结果当成完整索引
-        self.set_status("谱面扫描已取消（沿用上次的索引）", "#a60")
+        if not self.runner.busy:
+            self._on_progress(-1, -1, "")
+            self.set_status("谱面扫描已取消", "#a60")
         self.log("谱面扫描已取消，未改动已有谱面索引。")
 
     # ------------------------------------------------------------------ #
     # 导出
     # ------------------------------------------------------------------ #
-    def _filtered_scores(self) -> list:
-        scope = self.scope_var.get()
-        if scope == "all":
-            return list(self.all_scores)
-        days = 30 if scope == "days30" else 7
-        from osu_db import datetime_to_ticks
+    def _schedule_search(self, *_args):
+        self._set_filter_pending(True)
+        if self._search_after is not None:
+            self.root.after_cancel(self._search_after)
+        self._filter_generation += 1
+        self._search_after = self.root.after(250, self._refresh_export_table)
 
-        now_utc = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
-        cutoff = datetime_to_ticks(now_utc - _dt.timedelta(days=days))
-        return [s for s in self.all_scores if s.ticks >= cutoff]
+    def _refresh_export_table(self, keep_page=False) -> None:
+        if self._search_after is not None:
+            self.root.after_cancel(self._search_after)
+            self._search_after = None
+        self._filter_generation += 1
+        generation = self._filter_generation
+        view = self.view
+        query, scope, index = self.search_var.get(), self.scope_var.get(), self.beatmaps
 
-    def _refresh_export_table(self) -> None:
-        if not hasattr(self, "export_tree"):
-            return
-        # 记住当前勾选，刷新后按「成绩身份」恢复，避免异步加载谱面名时丢失勾选
-        previously_selected = {
-            self._iid_identity.get(iid) for iid in self.export_selected
-        }
-        previously_selected.discard(None)
+        def apply(matches):
+            if view is self.view and generation == self._filter_generation:
+                view.apply_filter(matches, keep_page)
+                self._render_export_page()
+                self._set_filter_pending(False)
 
-        for item in self.export_tree.get_children():
-            self.export_tree.delete(item)
-        self.export_selected.clear()
-        self._iid_identity = {}
+        if scope == "all" and not query.strip():
+            apply((view.scores, view.keys))
+        else:
+            self._set_filter_pending(True)
+            self.runner.background(lambda: view.matches(scope, query, index), apply)
 
-        if not self.all_scores:
-            self.export_count_label.configure(text="已选 0 条")
-            return
+    def _set_filter_pending(self, pending):
+        self._filter_pending = pending
+        state = "disabled" if pending else "normal"
+        self.select_filtered_button.configure(state=state)
+        self.deselect_filtered_button.configure(state=state)
 
-        scores = self._filtered_scores()
-        scores.sort(key=lambda s: s.ticks, reverse=True)
-        self.visible_scores = scores
+    def _change_page(self, delta) -> None:
+        page = min(max(self.view.page + delta, 0), self.view.page_count - 1)
+        if self.view.page != page:
+            self.view.page = page
+            self._render_export_page()
+            self.export_tree.yview_moveto(0)
 
-        replay_names = set()
-        if self.folder_info and self.folder_info.ok:
-            replay_dir = safety.replay_dir_path(self.folder_info.folder)
-            if os.path.isdir(replay_dir):
-                try:
-                    replay_names = {
-                        n.lower() for n in os.listdir(replay_dir) if n.lower().endswith(".osr")
-                    }
-                except OSError:
-                    replay_names = set()
+    def _beatmap_cells(self, score):
+        md5 = score.beatmap_md5
+        if self.beatmaps is None:
+            return md5[:12] + "…", ()
+        name = self.beatmaps.short_name_of(md5)
+        tags = () if self.beatmaps.get(md5) else ("missing",)
+        return name, tags
 
-        for score in scores:
-            name = (self.beatmaps.short_name_of(score.beatmap_md5)
-                    if self.beatmaps is not None
-                    else score.beatmap_md5[:12] + "…")
-            has_replay = score.replay_filename.lower() in replay_names
-            tags = () if (self.beatmaps is None or self.beatmaps.get(score.beatmap_md5)) else ("missing",)
-            iid = str(id(score))
-            self._iid_identity[iid] = score.key
-            checked = score.key in previously_selected
-            if checked:
-                self.export_selected.add(iid)
-            self.export_tree.insert(
-                "", "end", iid=iid,
-                values=(
-                    "☑" if checked else "☐", name, "{:,}".format(score.total_score),
-                    "%.2f%%" % score.accuracy, score.mods_text,
-                    score.play_time_text(), "有" if has_replay else "—",
-                ),
-                tags=tags,
-            )
-        self.export_count_label.configure(
-            text="已选 %d 条（共 %d 条）" % (len(self.export_selected), len(scores))
-        )
+    def _render_export_page(self) -> None:
+        rows = {}
+        updates = []
+        replay_names = self.folder_info.replay_names if self.folder_info else set()
+        for n, score in enumerate(self.view.page_scores()):
+            # Tk 行只是可复用的页面槽位；勾选与导出均使用 score.key。
+            iid = "row%d" % n
+            rows[iid] = score
+            if self._page_rows.get(iid) is score:
+                continue
+            name, tags = self._beatmap_cells(score)
+            values = ("☑" if score.key in self.view.selected else "☐", name,
+                      "{:,}".format(score.total_score), "%.2f%%" % score.accuracy,
+                      score.mods_text, score.play_time_text(),
+                      "有" if score.replay_filename.lower() in replay_names else "—")
+            updates.append((iid, iid in self._page_rows, values, tags))
+        self._update_tree_rows(updates, """
+            lassign $row iid exists values tags
+            if {$exists} {
+                $tree item $iid -values $values -tags $tags
+            } else {
+                $tree insert {} end -id $iid -values $values -tags $tags
+            }
+        """)
+        removed = self._page_rows.keys() - rows.keys()
+        if removed:
+            self.export_tree.delete(*removed)
+        self._page_rows = rows
+        self.prev_button.configure(state="normal" if self.view.page else "disabled")
+        self.next_button.configure(
+            state="normal" if self.view.page + 1 < self.view.page_count else "disabled")
+        self.page_label.configure(text="第 %d / %d 页　共 %d 条" % (
+            self.view.page + 1, self.view.page_count, len(self.view.filtered)))
+        self._update_export_count()
+
+    def _update_tree_rows(self, rows, operation):
+        """用一次 Tk 调用完成单页更新，避免与扫描线程反复争抢 GIL。
+
+        operation 仅使用程序内固定的 Tcl 代码。谱面名、玩家名等始终作为
+        列表参数传入，Tcl 不会将数据里的括号、分号或其他字符解释为代码。
+        """
+        if rows:
+            loop = "foreach row $rows {" + operation + "}"
+            self.export_tree.tk.call("apply", (("tree", "rows"), loop),
+                                     self.export_tree._w, tuple(rows))
+
+    def _update_export_count(self):
+        self.export_count_label.configure(text="已选 %d 条（当前筛选 %d 条 / 共 %d 条）" % (
+            self.view.selected_count, len(self.view.filtered), len(self.view.scores)))
 
     def _on_export_click(self, event) -> None:
         row = self.export_tree.identify_row(event.y)
         column = self.export_tree.identify_column(event.x)
-        if not row or column != "#1":
-            return
-        self._toggle_row(row)
+        if row and column == "#1":
+            self._toggle_row(row)
 
     def _toggle_row(self, iid: str) -> None:
-        values = list(self.export_tree.item(iid, "values"))
-        if not values:
+        score = self._page_rows.get(iid)
+        if score is None:
             return
-        if iid in self.export_selected:
-            self.export_selected.discard(iid)
-            values[0] = "☐"
+        key = score.key
+        if key in self.view.selected:
+            self.view.selected.remove(key)
+            mark = "☐"
         else:
-            self.export_selected.add(iid)
-            values[0] = "☑"
-        self.export_tree.item(iid, values=values)
-        self.export_count_label.configure(
-            text="已选 %d 条（共 %d 条）" % (len(self.export_selected), len(self.visible_scores))
-        )
+            self.view.selected.add(key)
+            mark = "☑"
+        for row, record in self._page_rows.items():
+            if record.key == key:
+                self.export_tree.set(row, "selected", mark)
+        self._update_export_count()
+
+    def _sync_checkmarks(self):
+        updates = [(iid, "☑" if score.key in self.view.selected else "☐")
+                   for iid, score in self._page_rows.items()]
+        self._update_tree_rows(updates, """
+            lassign $row iid mark
+            $tree set $iid selected $mark
+        """)
+        self._update_export_count()
 
     def _select_all_export(self, selected: bool) -> None:
-        self.export_selected.clear()
-        for iid in self.export_tree.get_children():
-            values = list(self.export_tree.item(iid, "values"))
-            values[0] = "☑" if selected else "☐"
-            self.export_tree.item(iid, values=values)
-            if selected:
-                self.export_selected.add(iid)
-        self.export_count_label.configure(
-            text="已选 %d 条（共 %d 条）" % (len(self.export_selected), len(self.visible_scores))
-        )
+        if self._filter_pending:
+            return
+        self.view.select_filtered(selected)
+        self._sync_checkmarks()
+
+    def _clear_export_selection(self) -> None:
+        self.view.selected.clear()
+        self._sync_checkmarks()
 
     def _do_export(self) -> None:
         if not self._require_folder():
             return
-        if not self.export_selected:
+        if not self.view.selected:
             show_warning(self.root, APP_TITLE,
-                         "还没有选中任何成绩。\n点每行最左边的「☐」可以勾选。")
+                         "还没有选中任何成绩。点每行最左边的「☐」可以勾选。")
             return
 
-        chosen_scores = [s for s in self.visible_scores if str(id(s)) in self.export_selected]
-        if not chosen_scores:
-            show_warning(self.root, APP_TITLE, "选中的成绩不在当前范围内，请刷新后重试。")
-            return
+        folder = self.folder_info.folder
+        cache_path = self._cache_file("scores_db.pkl")
+        current = self.view
+        selected = current.selected.copy()
 
+        def work(runner):
+            # 目录可能被 osu! 或其他程序改动，确认数量必须来自此刻的磁盘库。
+            import core as core
+            info = core.inspect_osu_folder(folder, cache_path=cache_path)
+            if not info.ok:
+                raise ValueError(info.error)
+            latest = ExportView(info.db.all_scores())
+            latest.selected = selected.copy()
+            chosen, removed = latest.chosen_scores()
+            if runner.cancelled.is_set():
+                raise InterruptedError
+            return info, latest, chosen, removed
+
+        def checked(result):
+            if current is not self.view or self.folder.get().strip() != folder:
+                self.set_status("目录已更改，请重新读取后导出", "#a60")
+                return
+            info, latest, chosen, removed = result
+            latest.selected = current.selected
+            latest.selected.intersection_update(latest.keys)
+            info.process_state = self.folder_info.process_state
+            self.folder_info = info
+            self.db = info.db
+            latest.page = current.page
+            self.view = latest
+            self._refresh_export_table(keep_page=True)
+            notice = "已剔除 %d 条不在当前成绩库中的选择" % removed if removed else ""
+            if notice:
+                self.log(notice)
+                self.set_status(notice, "#a60")
+            if not chosen:
+                self.set_status(notice or "当前成绩库没有选中的成绩", "#a60")
+                return
+            if not messagebox.askyesno(APP_TITLE, "将导出 %d 条成绩。%s确定继续吗？" % (
+                    len(chosen), ("\n" + notice + "。\n") if notice else "\n")):
+                return
+            self._export_chosen(info, chosen, notice)
+
+        if self.runner.start(work, on_done=checked, on_error=self._on_export_error,
+                             on_cancel=self._on_export_cancelled):
+            self._set_busy(True, "正在核对已选成绩…")
+
+    def _export_chosen(self, info, chosen, notice):
         output_dir = filedialog.askdirectory(title="选择成绩包保存位置")
         if not output_dir:
             return
-
-        folder = self.folder.get().strip()
-        pack_name = pack.default_pack_name(self.folder_info.player or "player")
         include_replays = bool(self.include_replays.get())
         v1_compat = bool(self.v1_compat.get())
-        scope_text = {"all": "全部", "days30": "最近30天", "days7": "最近7天"}.get(
-            self.scope_var.get(), "全部")
-        db = self.db
+        beatmaps = self.beatmaps
 
         def work(runner):
+            import core as core
+            import pack as pack
+            pack_name = pack.default_pack_name(info.player or "player")
             def progress(done, total, note):
                 runner._report(done, total, "打包回放 " + note)
-
-            return core.export_scores(
-                folder=folder, db=db, scores=chosen_scores,
-                output_dir=output_dir, pack_name=pack_name,
-                include_replays=include_replays,
-                player_name=self.folder_info.player,
-                scope="%s（%d 条）" % (scope_text, len(chosen_scores)),
-                v1_compat=v1_compat,
-                beatmaps=self.beatmaps,
-                progress=progress,
-                should_cancel=lambda: runner.cancelled.is_set(),
+            result = core.export_scores(
+                folder=info.folder, db=info.db, scores=chosen, output_dir=output_dir,
+                pack_name=pack_name, include_replays=include_replays,
+                player_name=info.player, scope="全部已选（%d 条）" % len(chosen),
+                v1_compat=v1_compat, beatmaps=beatmaps, progress=progress,
+                should_cancel=runner.cancelled.is_set,
             )
+            # 通过同一个只读索引汇总，无须在主线程解压和重读刚生成的包。
+            metadata = (beatmaps.export_subset({s.beatmap_md5 for s in chosen})
+                        if beatmaps is not None else {})
+            return result, len(metadata), sum(bool(it.get("beatmapset_id", 0) > 0)
+                                               for it in metadata.values())
 
-        self._set_busy(True, "正在生成成绩包…")
-        self.log("开始导出 %d 条成绩（%s回放）…" % (len(chosen_scores), "含" if include_replays else "不含"))
-        self.runner.start(work, on_done=self._on_export_done,
-                          on_error=self._on_export_error,
-                          on_cancel=self._on_export_cancelled)
+        self._set_busy(True, "正在生成成绩包…" + notice)
+        self.log("开始导出 %d 条成绩（%s回放）…" % (len(chosen), "含" if include_replays else "不含"))
+        self.runner.start(work, on_done=lambda data: self._on_export_done(data, notice),
+                          on_error=self._on_export_error, on_cancel=self._on_export_cancelled)
 
-    def _on_export_done(self, result: pack.ExportResult) -> None:
+    def _on_export_done(self, data, notice) -> None:
+        import pack as pack
+        result, known, with_set = data
         self._set_busy(False)
         self.progress.configure(value=0)
-        self.set_status("成绩包已生成", "#060")
+        self.set_status("成绩包已生成" + ("；" + notice if notice else ""), "#060")
         self.log("导出完成：%s（%d 条成绩 / %d 个谱面 / %d 个回放 / %s）"
                  % (result.path, result.score_count, result.beatmap_count,
                     result.replay_count, pack.pack_size_text(result.size_bytes)))
-
-        # v3：报告谱面信息附带情况
-        info_line = ""
-        try:
-            loaded = pack.load_pack(pack.extract_pack(result.path))
-            known = len(loaded.beatmap_info)
-            with_set = sum(1 for info in loaded.beatmap_info.values()
-                           if int(info.get("beatmapset_id") or 0) > 0)
-            info_line = ("\n\n谱面信息：%d / %d 个谱面带曲名，其中 %d 个有官网编号。"
-                         % (known, result.beatmap_count, with_set))
-            if known < result.beatmap_count:
-                info_line += ("\n（有 %d 个谱面在本机 Songs 里找不到，包里只能带 md5）"
-                              % (result.beatmap_count - known))
-            pack.cleanup_extracted(loaded.root_dir)
-        except Exception:  # noqa: BLE001  只是附加信息，读不出来不影响导出成功
-            info_line = ""
-
+        info_line = "\n\n谱面信息：%d / %d 个谱面带曲名，其中 %d 个有官网编号。" % (
+            known, result.beatmap_count, with_set)
+        if known < result.beatmap_count:
+            info_line += "\n（有 %d 个谱面在本机 Songs 里找不到，包里只能带 md5）" % (
+                result.beatmap_count - known)
         if messagebox.askyesno(
             APP_TITLE,
             "成绩包已生成：\n%s\n\n%d 条成绩 · %d 个谱面 · %d 个回放 · %s%s\n\n"
@@ -994,7 +1310,15 @@ class SyncApp:
     # ------------------------------------------------------------------ #
     # 导入
     # ------------------------------------------------------------------ #
+    def _on_pack_path_changed(self, *_args):
+        self.loaded_pack = None
+        self._invalidate_plan()
+        self.pack_badge.configure(text="路径已更改，按回车读取", foreground="#666")
+
     def _pick_pack(self) -> None:
+        if self.runner.busy:
+            show_warning(self.root, APP_TITLE, "请等当前任务完成后再选择成绩包。")
+            return
         chosen = filedialog.askopenfilename(
             title="选择成绩包",
             filetypes=[("成绩包", "*.zip"), ("所有文件", "*.*")],
@@ -1004,6 +1328,9 @@ class SyncApp:
             self._load_pack()
 
     def _pick_pack_folder(self) -> None:
+        if self.runner.busy:
+            show_warning(self.root, APP_TITLE, "请等当前任务完成后再选择成绩包。")
+            return
         chosen = filedialog.askdirectory(title="选择成绩包文件夹（含 manifest.json）")
         if chosen:
             self.pack_path.set(os.path.normpath(chosen))
@@ -1013,20 +1340,43 @@ class SyncApp:
         path = self.pack_path.get().strip()
         if not path:
             return
+        if self.runner.busy:
+            show_warning(self.root, APP_TITLE, "请等当前任务完成后再选择成绩包。")
+            return
         self.pack_badge.configure(text="读取中…", foreground="#666")
-        self.current_plan = None
-        self.import_button.configure(state="disabled")
+        self._invalidate_plan()
+        self.loaded_pack = None
+        previous_root = getattr(self, "_extracted_root", None)
+        self._extracted_root = None
 
         def work(runner):
+            import pack as pack
+            if previous_root:
+                pack.cleanup_extracted(previous_root)
             if os.path.isdir(path):
                 return pack.load_pack(path), None
             root = pack.extract_pack(path)
-            return pack.load_pack(root), root
+            try:
+                return pack.load_pack(root), root
+            except Exception:
+                pack.cleanup_extracted(root)
+                raise
 
-        self.runner.start(work, on_done=self._on_pack_loaded,
-                          on_error=self._on_pack_error)
+        def done(result):
+            if self.pack_path.get().strip() != path:
+                _, extracted_root = result
+                if extracted_root:
+                    def cleanup():
+                        import pack as pack
+                        pack.cleanup_extracted(extracted_root)
+                    self.runner.background(cleanup, lambda _: None)
+                return
+            self._on_pack_loaded(result)
+
+        self.runner.start(work, on_done=done, on_error=self._on_pack_error)
 
     def _on_pack_loaded(self, result) -> None:
+        import pack as pack
         loaded, extracted_root = result
         self.loaded_pack = loaded
         self._extracted_root = extracted_root
@@ -1050,24 +1400,22 @@ class SyncApp:
         show_error(self.root, "成绩包读取失败", "成绩包读取失败：\n%s\n\n%s" % (exc, detail))
 
     def _invalidate_plan(self) -> None:
-        """目标库 / 成绩包 / 过滤条件变了，旧计划就作废，必须重新预演。"""
+        """使已完成和正在后台计算的旧计划同时失效。"""
+        self._plan_generation += 1
         self.current_plan = None
-        self.import_button.configure(state="disabled")
+        if hasattr(self, "import_button"):
+            self.import_button.configure(state="disabled")
+        if self._missing_plan is not None:
+            self._missing_plan = None
+            self._display_missing([])
 
     def _on_conflict_change(self, _event=None) -> None:
-        index = self.conflict_combo.current()
-        policy = (merge.CONFLICT_KEEP_TARGET, merge.CONFLICT_USE_SOURCE,
-                  merge.CONFLICT_SKIP)[max(0, min(index, 2))]
-        self.conflict_policy.set(policy)
         self._invalidate_plan()
 
-    def _build_filters(self) -> FilterOptions:
-        players = ()
-        if self.filter_players.get() and self.folder_info and self.folder_info.player:
-            players = (self.folder_info.player,)
-        return FilterOptions(players=players)
-
     def _do_preview(self) -> None:
+        if self.runner.busy:
+            show_warning(self.root, APP_TITLE, "请等当前任务完成后再预演。")
+            return
         if not self._require_folder():
             return
         if self.loaded_pack is None:
@@ -1076,21 +1424,41 @@ class SyncApp:
 
         pack_data = self.loaded_pack
         folder = self.folder.get().strip()
-        filters = self._build_filters()
-        policy = self.conflict_policy.get()
+        players = (self.folder_info.player,) if self.filter_players.get() and self.folder_info.player else ()
+        policy_index = max(0, min(self.conflict_combo.current(), 2))
         beatmaps = self.beatmaps
+        generation = self._plan_generation
+        self.current_plan = None
+        self.import_button.configure(state="disabled")
 
         def work(runner):
-            return core.prepare_import(
+            import core as core
+            import merge as merge
+            filters = merge.FilterOptions(players=players)
+            policy = (merge.CONFLICT_KEEP_TARGET, merge.CONFLICT_USE_SOURCE,
+                      merge.CONFLICT_SKIP)[policy_index]
+            plan = core.prepare_import(
                 pack=pack_data, folder=folder, filters=filters,
                 conflict_policy=policy, beatmaps=beatmaps,
             )
+            items = core.resolve_missing_beatmaps(
+                plan, pack=pack_data, beatmaps=beatmaps, net_cache=self._lookup_cache()
+            ) if plan.missing_beatmaps else []
+            return plan, items
+
+        def done(result):
+            if generation != self._plan_generation:
+                self._set_busy(False)
+                self.set_status("预演条件已改变，请重新预演。", "#a60")
+                return
+            self._on_preview_done(*result)
 
         self._set_busy(True, "正在预演…")
-        self.runner.start(work, on_done=self._on_preview_done,
+        self.runner.start(work, on_done=done,
                           on_error=self._on_preview_error)
 
-    def _on_preview_done(self, plan: merge.MergePlan) -> None:
+    def _on_preview_done(self, plan: merge.MergePlan, missing_items) -> None:
+        import merge as merge
         self._set_busy(False)
         self.current_plan = plan
         self.set_status("预演完成", "#060")
@@ -1118,10 +1486,6 @@ class SyncApp:
                                 "{:,}".format(target_score.total_score)))
             lines.append("")
         if plan.missing_beatmaps:
-            missing_items = core.resolve_missing_beatmaps(
-                plan, pack=self.loaded_pack, beatmaps=self.beatmaps,
-                net_cache=self._lookup_cache(),
-            )
             lines.append("── 本机缺失的谱面（成绩会写入，但需导入谱面后才显示） ──")
             for index, item in enumerate(missing_items[:20], start=1):
                 lines.append("  %d. %s" % (index, item.display_name))
@@ -1146,7 +1510,8 @@ class SyncApp:
                     plan.filtered_count))
 
         # v3：同步刷新「缺失谱面」页
-        self._refresh_missing_tab(plan)
+        self._missing_plan = plan
+        self._display_missing(missing_items)
         if plan.missing_beatmaps:
             self.log("本机缺失 %d 个谱面，详见「缺失谱面」页。" % len(plan.missing_beatmaps))
 
@@ -1196,6 +1561,7 @@ class SyncApp:
         folder = self.folder.get().strip()
 
         def work(runner):
+            import core as core
             def progress(done, total, note):
                 runner._report(done, total, "复制回放 " + note)
 
@@ -1262,21 +1628,33 @@ class SyncApp:
     # 备份
     # ------------------------------------------------------------------ #
     def _refresh_backups(self) -> None:
-        if not hasattr(self, "backup_tree"):
-            return
-        for item in self.backup_tree.get_children():
-            self.backup_tree.delete(item)
+        self._ensure_tab(self.tab_backup)
+        self._backup_generation += 1
+        generation = self._backup_generation
         folder = self.folder.get().strip()
-        if not folder or not os.path.isdir(folder):
+        children = self.backup_tree.get_children()
+        if children:
+            self.backup_tree.delete(*children)
+        if not folder:
             return
-        for backup in safety.list_backups(folder):
-            self.backup_tree.insert(
-                "", "end",
-                values=(backup.created_text, backup.size_text,
-                        backup.md5[:12], os.path.basename(backup.path)),
-            )
 
-    def _selected_backup_path(self) -> str | None:
+        def show(items):
+            def append(start=0):
+                if generation != self._backup_generation or folder != self.folder.get().strip():
+                    return
+                for backup in items[start:start + 100]:
+                    self.backup_tree.insert("", "end", values=(
+                        backup.created_text, backup.size_text, backup.md5[:12],
+                        os.path.basename(backup.path)))
+                if start + 100 < len(items):
+                    self.root.after(1, append, start + 100)
+            append()
+        def work():
+            from safety import list_backups
+            return list_backups(folder)
+        self.runner.background(work, show)
+
+    def _selected_backup_path(self) -> Optional[str]:
         selection = self.backup_tree.selection()
         if not selection:
             return None
@@ -1284,7 +1662,8 @@ class SyncApp:
         if not values:
             return None
         folder = self.folder.get().strip()
-        return os.path.join(safety.backup_dir_path(folder), values[3])
+        from safety import backup_dir_path
+        return os.path.join(backup_dir_path(folder), values[3])
 
     def _do_restore(self) -> None:
         if not self._require_folder():
@@ -1303,6 +1682,7 @@ class SyncApp:
         folder = self.folder.get().strip()
 
         def work(runner):
+            import safety as safety
             return safety.restore_backup(folder, path)
 
         def done(safety_backup):
@@ -1329,96 +1709,87 @@ class SyncApp:
         if not path:
             show_warning(self.root, APP_TITLE, "请先在列表里选一个备份。")
             return
-        if not os.path.isfile(path):
-            show_warning(self.root, APP_TITLE, "这个备份文件已经不在了，列表已刷新。")
-            self._refresh_backups()
-            return
         if not messagebox.askyesno(
             APP_TITLE,
             "确定要永久删除这个备份吗？\n\n%s\n\n"
             "只删除备份文件本身，不影响当前的 scores.db。" % os.path.basename(path),
         ):
             return
-        try:
-            os.unlink(path)
-        except OSError as exc:
-            show_error(self.root, "删除备份失败", "删除备份失败：\n%s" % exc)
-            return
-        self.log("已删除备份：%s" % os.path.basename(path))
-        self.set_status("已删除备份", "#060")
-        self._refresh_backups()
+        def done(_result):
+            self.log("已删除备份：%s" % os.path.basename(path))
+            self.set_status("已删除备份", "#060")
+            self._refresh_backups()
+
+        def failed(exc, _detail):
+            self._refresh_backups()
+            if isinstance(exc, FileNotFoundError):
+                show_warning(self.root, APP_TITLE, "这个备份文件已经不在了，列表已刷新。")
+            else:
+                show_error(self.root, "删除备份失败", "删除备份失败：\n%s" % exc)
+
+        self.runner.start(lambda runner: os.unlink(path), on_done=done, on_error=failed)
 
     def _open_backup_dir(self) -> None:
         folder = self.folder.get().strip()
         if not folder:
             show_warning(self.root, APP_TITLE, "请先选择 osu! 文件夹。")
             return
-        directory = safety.backup_dir_path(folder)
-        if not os.path.isdir(directory):
-            show_warning(self.root, APP_TITLE, "还没有任何备份。")
-            return
-        self._open_in_explorer(directory)
+        def work():
+            from safety import backup_dir_path
+            directory = backup_dir_path(folder)
+            return directory if os.path.isdir(directory) else ""
+        def done(directory):
+            if directory:
+                self._open_in_explorer(directory)
+            else:
+                show_warning(self.root, APP_TITLE, "还没有任何备份。")
+        self.runner.background(work, done)
 
     # ------------------------------------------------------------------ #
     # 缺失谱面（v3）
     # ------------------------------------------------------------------ #
     def _lookup_cache(self) -> "lookup.LookupCache":
+        import beatmap_lookup as lookup
         return lookup.LookupCache(self._cache_file("beatmap_lookup.json"))
 
-    def _refresh_missing_tab(self, plan=None, switch: bool = False) -> None:
-        """按最近的预演结果刷新缺失谱面列表。"""
-        if plan is not None:
-            self._missing_plan = plan
-        plan = self._missing_plan
-
-        for item in self.missing_tree.get_children():
-            self.missing_tree.delete(item)
-        self.missing_items = []
-
-        if plan is None or not plan.missing_beatmaps:
-            self.missing_count_label.configure(
-                text="本机没有缺失的谱面" if plan is not None else "暂无数据（先到「导入」页点预演）",
-                foreground="#060" if plan is not None else "#666",
-            )
-            return
-
-        items = core.resolve_missing_beatmaps(
-            plan, pack=self.loaded_pack, beatmaps=self.beatmaps,
-            net_cache=self._lookup_cache(),
-        )
+    def _display_missing(self, items) -> None:
+        """分批替换 Treeview 中的条目，让大成绩包的预演仍可交互。"""
+        self._ensure_tab(self.tab_missing)
+        self._missing_generation += 1
+        generation = self._missing_generation
         self.missing_items = items
+        with_name = sum(item.has_name for item in items)
+        with_set = sum(bool(item.beatmapset_id) for item in items)
+        self.lookup_button.configure(state="normal" if with_name < len(items) else "disabled")
+        if items:
+            label = "共 %d 个缺失谱面：%d 个已知曲名，%d 个有官网编号" % (
+                len(items), with_name, with_set)
+        else:
+            label = ("本机没有缺失的谱面" if self._missing_plan is not None
+                     else "暂无数据（先到「导入」页点预演）")
+        self.missing_count_label.configure(text=label, foreground="#060" if self._missing_plan else "#666")
+        old_rows = self.missing_tree.get_children()
 
-        for index, item in enumerate(items, start=1):
-            tags = ()
-            if not item.has_name:
-                tags = ("unknown",)
-            elif not item.beatmapset_id:
-                tags = ("noset",)
-            self.missing_tree.insert(
-                "", "end", iid=item.md5,
-                values=(
-                    index,
-                    item.title or "（未知）",
-                    item.version or "—",
-                    item.mode_text or "—",
-                    item.score_count,
-                    item.beatmapset_id or "—",
-                    item.source_text,
-                    item.best_url or "（无，可联网查询）",
-                ),
-                tags=tags,
-            )
+        def draw(offset=0, removed=0):
+            if generation != self._missing_generation:
+                return
+            if removed < len(old_rows):
+                self.missing_tree.delete(*old_rows[removed:removed + 200])
+                self.root.after(1, draw, offset, removed + 200)
+                return
+            batch = items[offset:offset + 100]
+            for index, item in enumerate(batch, offset + 1):
+                tags = ("unknown",) if not item.has_name else (() if item.beatmapset_id else ("noset",))
+                self.missing_tree.insert(
+                    "", "end", iid=item.md5, tags=tags,
+                    values=(index, item.title or "（未知）", item.version or "—",
+                            item.mode_text or "—", item.score_count, item.beatmapset_id or "—",
+                            item.source_text, item.best_url or "（无，可联网查询）"),
+                )
+            if offset + len(batch) < len(items):
+                self.root.after(1, draw, offset + len(batch), removed)
 
-        with_name = sum(1 for item in items if item.has_name)
-        with_set = sum(1 for item in items if item.beatmapset_id)
-        text = "共 %d 个缺失谱面：%d 个已知曲名，%d 个有官网编号" % (
-            len(items), with_name, with_set)
-        self.missing_count_label.configure(text=text, foreground="#060")
-        self.lookup_button.configure(
-            state="normal" if with_name < len(items) else "disabled"
-        )
-        if switch:
-            self.notebook.select(self.tab_missing)
+        draw()
 
     def _selected_missing(self) -> list:
         return [self.missing_tree.item(iid, "values")
@@ -1438,21 +1809,39 @@ class SyncApp:
         self._open_url(item.best_url)
 
     def _copy_missing_links(self) -> None:
-        links = [item.best_url for item in self.missing_items if item.best_url]
-        if not links:
-            show_warning(self.root, APP_TITLE, "还没有任何官网链接可复制。")
-            return
-        self._to_clipboard("\n".join(links))
-        self.log("已复制 %d 个谱面链接到剪贴板。" % len(links))
-        self.set_status("已复制 %d 个链接" % len(links), "#060")
+        items = self.missing_items
+
+        def work():
+            links = [item.best_url for item in items]
+            links = [url for url in links if url]
+            return "\n".join(links), len(links)
+
+        def done(result):
+            text, count = result
+            if not count:
+                show_warning(self.root, APP_TITLE, "还没有任何官网链接可复制。")
+                return
+            self._to_clipboard(text)
+            self.log("已复制 %d 个谱面链接到剪贴板。" % count)
+            self.set_status("已复制 %d 个链接" % count, "#060")
+
+        self.runner.background(work, done)
 
     def _copy_missing_text(self) -> None:
-        if not self.missing_items:
+        items = self.missing_items
+        if not items:
             show_warning(self.root, APP_TITLE, "还没有缺失谱面清单。")
             return
-        self._to_clipboard(core.missing_beatmaps_text(self.missing_items))
-        self.log("已复制缺失谱面清单（%d 个）。" % len(self.missing_items))
-        self.set_status("已复制清单", "#060")
+
+        def done(text):
+            self._to_clipboard(text)
+            self.log("已复制缺失谱面清单（%d 个）。" % len(items))
+            self.set_status("已复制清单", "#060")
+
+        def work():
+            from core import missing_beatmaps_text
+            return missing_beatmaps_text(items)
+        self.runner.background(work, done)
 
     def _save_missing_csv(self) -> None:
         if not self.missing_items:
@@ -1466,17 +1855,23 @@ class SyncApp:
         )
         if not path:
             return
-        try:
-            # 带 BOM，Excel 打开中文不乱码
+        items = self.missing_items
+
+        def work():
             with open(path, "w", encoding="utf-8-sig", newline="") as handle:
-                handle.write(core.missing_beatmaps_csv(self.missing_items))
-        except OSError as exc:
+                from core import missing_beatmaps_csv
+                handle.write(missing_beatmaps_csv(items))
+
+        def done(_):
+            self.log("缺失谱面清单已保存：%s" % path)
+            self.set_status("清单已保存", "#060")
+            if messagebox.askyesno(APP_TITLE, "清单已保存：\n%s\n\n要打开所在文件夹吗？" % path):
+                self._open_in_explorer(os.path.dirname(path))
+
+        def failed(exc, detail):
             show_error(self.root, APP_TITLE, "保存失败：%s" % exc)
-            return
-        self.log("缺失谱面清单已保存：%s" % path)
-        self.set_status("清单已保存", "#060")
-        if messagebox.askyesno(APP_TITLE, "清单已保存：\n%s\n\n要打开所在文件夹吗？" % path):
-            self._open_in_explorer(os.path.dirname(path))
+
+        self.runner.background(work, done, failed)
 
     def _do_lookup_missing(self) -> None:
         if not self.missing_items:
@@ -1495,22 +1890,29 @@ class SyncApp:
         ):
             return
 
-        cache = self._lookup_cache()
         items = self.missing_items
+        generation = self._missing_generation
 
         def work(runner):
+            import core as core
             def progress(done, total, note):
                 runner._report(done, total, "查询 " + note[:8] + "…")
 
             return core.lookup_missing_beatmaps(
-                items, cache=cache, progress=progress,
+                items, cache=self._lookup_cache(), progress=progress,
                 should_cancel=lambda: runner.cancelled.is_set(),
             )
 
         self._set_busy(True, "正在联网查询缺失谱面…")
         self.log("开始联网查询 %d 个缺失谱面…" % len(todo))
-        self.runner.start(work, on_done=self._on_lookup_done,
-                          on_error=self._on_lookup_error)
+        def done(results):
+            if generation == self._missing_generation:
+                self._on_lookup_done(results)
+            else:
+                self._set_busy(False)
+
+        self.runner.start(work, on_done=done, on_error=self._on_lookup_error,
+                          on_cancel=lambda: self._set_busy(False, "已取消联网查询"))
 
     def _on_lookup_done(self, results) -> None:
         self._set_busy(False)
@@ -1518,7 +1920,7 @@ class SyncApp:
         found = len(results or {})
         self.log("联网查询完成：%d 个谱面查到信息。" % found)
         self.set_status("联网查询完成", "#060")
-        self._refresh_missing_tab()
+        self._display_missing(self.missing_items)
         if not found:
             show_warning(
                 self.root, APP_TITLE,
@@ -1536,9 +1938,28 @@ class SyncApp:
     # ------------------------------------------------------------------ #
     # 杂项
     # ------------------------------------------------------------------ #
+    def shutdown(self):
+        self._folder_generation += 1
+        self._ui_ready.set()
+        self._filter_generation += 1
+        self._backup_generation += 1
+        self._missing_generation += 1
+        for callback in (self._log_after, self._folder_after):
+            if callback is not None:
+                self.root.after_cancel(callback)
+        self._log_after = self._folder_after = None
+        if self._search_after is not None:
+            self.root.after_cancel(self._search_after)
+            self._search_after = None
+        if self._scan_cancel is not None:
+            self._scan_cancel.set()
+        self.runner.cancel()
+        if self.runner.pump_id is not None:
+            self.root.after_cancel(self.runner.pump_id)
+            self.runner.pump_id = None
+
     def _cache_file(self, name: str) -> str:
-        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
-        return os.path.join(base, name)
+        return os.path.join(self.cache_dir, name)
 
     def _to_clipboard(self, text: str) -> None:
         try:
@@ -1551,13 +1972,12 @@ class SyncApp:
     def _open_url(self, url: str) -> None:
         if not url:
             return
-        try:
+        def work():
             import webbrowser
-
             webbrowser.open(url)
-            self.log("已在浏览器打开：%s" % url)
-        except Exception as exc:  # noqa: BLE001
-            show_error(self.root, APP_TITLE, "打开链接失败：%s\n%s" % (exc, url))
+        self.runner.background(work, lambda _: self.log("已在浏览器打开：%s" % url),
+                               lambda exc, _: show_error(self.root, APP_TITLE,
+                                                         "打开链接失败：%s\n%s" % (exc, url)))
 
     def _write_report(self, text: str) -> None:
         self.report_text.configure(state="normal")
@@ -1568,16 +1988,14 @@ class SyncApp:
     def _show_report(self) -> None:
         self.notebook.select(self.tab_import)
 
-    @staticmethod
-    def _open_in_explorer(path: str) -> None:
-        try:
+    def _open_in_explorer(self, path: str) -> None:
+        def work():
             if os.name == "nt":
                 os.startfile(path)  # noqa: S606
             else:
                 import subprocess
                 subprocess.Popen(["xdg-open", path])
-        except OSError:
-            pass
+        self.runner.background(work, lambda _: None)
 
 
 # --------------------------------------------------------------------------- #
@@ -1589,8 +2007,8 @@ def main() -> int:
     root = tk.Tk()
     try:
         style = ttk.Style()
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
+        if "winnative" in style.theme_names():
+            style.theme_use("winnative")
     except tk.TclError:
         pass
 
@@ -1600,7 +2018,7 @@ def main() -> int:
         if app.runner.busy:
             if not messagebox.askyesno(APP_TITLE, "还有任务在跑，确定要退出吗？"):
                 return
-            app.runner.cancel()
+        app.shutdown()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)

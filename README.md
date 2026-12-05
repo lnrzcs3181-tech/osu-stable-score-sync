@@ -5,9 +5,9 @@
 把本机成绩导出成一个「成绩包」，拷到另一台电脑（U 盘 / 网盘都行），
 安全地**合并**进那台机器的 `scores.db` —— 不是覆盖，是合并：
 两边都有的自动去重，包里多出的新增，冲突由你决定，回放缺哪个补哪个。
-纯 Python 标准库 + tkinter，**零第三方依赖，无需 pip install**。
+v5 首次手动选目录，以后打开工具会直接读上一次的成绩。纯 Python 标准库 + tkinter，**零第三方依赖，无需 pip install**。
 
-[English](README.en.md) · [设计文档](docs/DESIGN.zh.md) · [v4 修复说明](docs/release-notes-v4.zh.md) · [历史版本存档](legacy/README.md)
+[English](README.en.md) · [设计文档](docs/DESIGN.zh.md) · [v5 变更与笔记本、台式机性能对照](docs/release-notes-v5.zh.md) · [v4 修复说明](docs/release-notes-v4.zh.md) · [历史版本存档](legacy/README.md)
 
 > **与 ppy / osu! 官方无关。** "osu!" 是 ppy Pty Ltd 的商标，此处仅用于说明兼容对象。
 > 本工具只读写**本地文件**：不登录、不上传、不与游戏服务器通信。
@@ -24,7 +24,7 @@ osu!stable 的本地成绩存在 `scores.db` + `Data/r` 里的 `.osr` 回放中�
 | 成绩只在包里 | 新增 |
 | 同一条键、内容不同 | 你选：保留目标机 / 用包覆盖 / 只报告 |
 | 目标机缺回放文件 | 复制过去；绝不覆盖已有文件（冲突时另存 `_sync1` 新名） |
-| 本机没装某张谱面 | 显示「曲名 + 难度 + 模式 + 官网下载链接」，不再是一串 md5 |
+| 本机没装某张谱面 | 有谱面信息时显示曲名、难度和模式。有谱面集编号时可打开官网详情页，仅有曲名或艺术家信息时可打开官网搜索页。缺少名称信息时显示 md5。 |
 
 ## 主要特性
 
@@ -49,7 +49,7 @@ osu!stable 的本地成绩存在 `scores.db` + `Data/r` 里的 `.osr` 回放中�
 
 ```bat
 python osu_score_sync.py                    :: 启动图形界面
-python selftest.py                          :: 117 项断言，全部在临时目录里跑
+python selftest.py                          :: 189 项断言，全部在临时目录里跑
 python selftest.py --real "D:\Games\osu!"   :: 额外对真实库做只读校验
 python diag.py "D:\Games\osu!"              :: 只读诊断（解析失败时把输出整段发 issue）
 ```
@@ -57,10 +57,20 @@ python diag.py "D:\Games\osu!"              :: 只读诊断（解析失败时把
 典型流程：
 
 1. **导出**页 → 选 osu! 目录 → 勾选成绩（或全选）→ 生成成绩包 `.zip`
-   （只含成绩约 150 KB，含回放约 10 MB）。
+   （默认包含回放约 10 MB；取消勾选则只含成绩约 150 KB）。
 2. 把 zip 拷到另一台电脑（U 盘、网盘随意）。
 3. **导入**页 → 选包 → **预演**（不写盘，先看完整计划）→ **执行融合**。
 4. **缺失谱面**页 → 按影响面优先下载谱面；**备份与回滚**页可随时还原或删除旧备份。
+
+## 目录、搜索与跨页导出
+
+首次点「浏览…」选择包含 `scores.db` 的 osu!stable 目录，也可以填入路径后点「读取」。有效目录会记在工具旁的 `cache/settings.json`。下次启动会自动读取该目录。若目录已移动，按状态栏提示重新选择。缓存不可写时仍可手动读取。
+
+导出表每页最多 300 条，按游玩时间从新到旧排列。选择「全部」「最近 30 天」或「最近 7 天」，也可以输入玩家名或谱面名的一部分，忽略大小写。输入停顿 250 毫秒后开始筛选。后台扫描结束后会补上曲名和缺失标记，期间可以先翻页或选成绩。
+
+「全选」和「全不选」作用于筛选出的**所有页**。「清空全部选择」清掉所有条件下的勾选。翻页、改搜索词、切换日期范围时，已选成绩都保留。点击「生成成绩包…」后，工具会重新核对当前目录的成绩库，剔除已经消失的已选成绩，并在状态栏说明。还有成绩可导出时，确认框会显示实际条数。
+
+成绩解析缓存位于 `cache/scores_db.pkl`，谱面索引缓存位于 `cache/beatmap_md5.json`。缓存损坏时可以重新生成。删除 `settings.json` 可清除记住的目录。缓存和日志只供本机使用。
 
 ## 离线声明
 
@@ -89,14 +99,16 @@ osu-scores-<玩家>-<机器名>-<时间>.zip
 ## 环境要求
 
 - Windows（osu!stable 本身是 Windows 软件；进程检测用 `tasklist`）
-- Python 3.9+ **带 tkinter**（python.org 安装包自带）；实测 3.12 / 3.14 可用
+- Python 3.9+ **带 tkinter**（python.org 安装包自带）
 - osu! **stable**（旧客户端）
+
+笔记本（AMD Ryzen 7 4800H with Radeon Graphics）和台式机（12th Gen Intel(R) Core(TM) i5-12400F）均使用 Windows、Python 3.14.2 和 Tk 8.6。两机的首屏、扫描和界面响应数据见 [v5 性能对照](docs/release-notes-v5.zh.md)。
 
 ## 自测
 
-`python selftest.py` 跑 117 项断言，全部在临时目录进行：解析 round-trip、
+`python selftest.py` 跑 189 项断言，全部在临时目录进行：解析 round-trip、
 混合编码、Target Practice extra、报错文本质量、回放命名规则、
-融合/冲突/幂等、成绩包导出→导入端到端、三种冲突策略下的真实写盘、备份/还原。
+融合/冲突/幂等、成绩包导出→导入端到端、三种冲突策略下的真实写盘、备份/还原。v5 还覆盖设置与缓存降级、分页选择、隐藏窗口冒烟和 5 万条合成成绩的解析及单页渲染。
 加 `--real <osu目录>` 可额外对真实 `scores.db` 做只读 round-trip 校验。
 
 ## 目录结构
@@ -110,9 +122,11 @@ osu-scores-<玩家>-<机器名>-<时间>.zip
 | `beatmaps.py` | Songs 扫描：`.osu` md5 → 曲名/难度/模式（带磁盘缓存） |
 | `beatmap_lookup.py` | 可选联网反查（默认关闭） |
 | `core.py` | 业务编排 —— 唯一决定「写什么」的模块 |
+| `cache.py` | 上次目录设置与成绩解析缓存 |
+| `export_view.py` | 导出页排序、筛选、分页与成绩身份选择 |
 | `safety.py` | 进程检测 / 校验备份 / 原子写 / 还原 |
 | `diag.py` | `scores.db` 只读诊断 |
-| `selftest.py` | 117 项断言，只用临时目录 |
+| `selftest.py` | 189 项断言，只用临时目录 |
 | `legacy/v1`、`legacy/v2` | 发布前的历史版本存档（见 [legacy/README.md](legacy/README.md)） |
 | `docs/` | 设计思路与发布说明（中文） |
 

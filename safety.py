@@ -36,25 +36,12 @@ __all__ = [
     "unique_temp_dir",
     "probe_writable",
     "read_osu_build",
-    "find_osu_folder",
-    "OsuFolderProbe",
 ]
 
 # 进程状态三态：检测不出来时不能假装「没在运行」
 OsuProcessState = str  # "running" / "not_running" / "unknown"
 
 _OSU_EXE = "osu!.exe"
-
-# 自动探测时优先尝试的路径（按经验排序）
-_COMMON_OSU_PATHS = (
-    r"C:\osu!",
-    r"D:\osu!",
-    r"E:\osu!",
-    r"%LOCALAPPDATA%\osu!",
-    r"%PROGRAMFILES%\osu!",
-    r"%PROGRAMFILES(X86)%\osu!",
-)
-
 
 # --------------------------------------------------------------------------- #
 # 路径
@@ -368,122 +355,3 @@ def restore_backup(osu_folder: str, backup_path: str) -> str:
             + ("已自动生成还原前备份：%s" % safety_backup if safety_backup else "")
         )
     return safety_backup
-
-
-# --------------------------------------------------------------------------- #
-# osu! 文件夹自动探测
-# --------------------------------------------------------------------------- #
-@dataclass
-class OsuFolderProbe:
-    folder: str
-    scores_db: bool
-    replay_dir: bool
-    replay_count: int
-    note: str
-
-
-def _candidate_from_registry() -> List[str]:
-    """从 osu! 协议注册表里找安装路径。"""
-    if os.name != "nt":
-        return []
-    try:
-        import winreg  # noqa: WPS433  (仅 Windows)
-    except ImportError:
-        return []
-
-    candidates: List[str] = []
-    keys = (
-        (winreg.HKEY_CLASSES_ROOT, r"osu\shell\open\command"),
-        (winreg.HKEY_CURRENT_USER, r"Software\Classes\osu\shell\open\command"),
-    )
-    for root, subkey in keys:
-        try:
-            with winreg.OpenKey(root, subkey) as handle:
-                value, _kind = winreg.QueryValueEx(handle, "")
-        except OSError:
-            continue
-        if not isinstance(value, str):
-            continue
-        # 形如: "C:\osu!\osu!.exe" "%1"
-        cleaned = value.strip()
-        if cleaned.startswith('"'):
-            end = cleaned.find('"', 1)
-            if end > 0:
-                cleaned = cleaned[1:end]
-        else:
-            cleaned = cleaned.split(" ")[0]
-        folder = os.path.dirname(cleaned)
-        if folder:
-            candidates.append(folder)
-    return candidates
-
-
-def find_osu_folder(extra_candidates: Optional[List[str]] = None) -> List[OsuFolderProbe]:
-    """返回探测到的、看起来像 osu! 安装目录的路径列表（按可信度排序）。
-
-    extra_candidates: 用户手动提供过的路径（例如刚拖进来的 osu!.exe）。
-    """
-    seen = set()
-    ordered: List[str] = []
-
-    def push(folder: Optional[str]) -> None:
-        if not folder:
-            return
-        normalized = os.path.normpath(os.path.abspath(folder))
-        key = normalized.lower()
-        if key in seen:
-            return
-        seen.add(key)
-        ordered.append(normalized)
-
-    for folder in extra_candidates or []:
-        if os.path.isfile(folder) and folder.lower().endswith("osu!.exe"):
-            push(os.path.dirname(folder))
-        else:
-            push(folder)
-
-    for folder in _candidate_from_registry():
-        push(folder)
-
-    for raw in _COMMON_OSU_PATHS:
-        expanded = os.path.expandvars(raw)
-        if "%" in expanded:  # 环境变量不存在时跳过
-            continue
-        push(expanded)
-
-    results: List[OsuFolderProbe] = []
-    for folder in ordered:
-        if not os.path.isdir(folder):
-            continue
-        has_db = os.path.isfile(scores_db_path(folder))
-        replay_dir = replay_dir_path(folder)
-        has_replay = os.path.isdir(replay_dir)
-        count = 0
-        if has_replay:
-            try:
-                count = sum(1 for name in os.listdir(replay_dir)
-                            if name.lower().endswith(".osr"))
-            except OSError:
-                count = 0
-        # 至少要像 osu! 目录：有 scores.db，或者有 osu!.exe
-        looks_like = has_db or os.path.isfile(os.path.join(folder, _OSU_EXE))
-        if not looks_like:
-            continue
-        note = []
-        if not has_db:
-            note.append("缺少 scores.db")
-        if not has_replay:
-            note.append("缺少 Data\\r 回放目录")
-        results.append(
-            OsuFolderProbe(
-                folder=folder,
-                scores_db=has_db,
-                replay_dir=has_replay,
-                replay_count=count,
-                note="；".join(note),
-            )
-        )
-
-    # 有 scores.db 的排前面
-    results.sort(key=lambda item: (not item.scores_db, -item.replay_count))
-    return results
